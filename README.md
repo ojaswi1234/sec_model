@@ -69,12 +69,19 @@ Configured in [configs/aegis_tiers.json](configs/aegis_tiers.json):
 | [aegis_ctm/engine.py](aegis_ctm/engine.py) | Unified streaming `AegisEngine` returning compact `AlertBundle`s |
 | [aegis_ctm/synthetic.py](aegis_ctm/synthetic.py) | Chronological 9-domain causal stream & adversarial red-team generator |
 | [aegis_ctm/purple.py](aegis_ctm/purple.py) | Purple-team evaluation metrics (Recall@FPR, PR-AUC, MCC, MTTD, QoA) & blind-spot auditor |
+| [aegis_ctm/converters.py](aegis_ctm/converters.py) | Real telemetry converters (OCSF JSONL, OTRF/Mordor Sysmon, BETH CSV, NetFlow CSV) + bounded shape extractor |
 | [aegis_ctm/torch_model.py](aegis_ctm/torch_model.py) | GPU-ready PyTorch Aegis-CTM (JEPA + SIGReg / VICReg / AE + anticipatory rollout) |
-| [scripts/train_ablation_colab.py](scripts/train_ablation_colab.py) | Kaggle / Colab A1–A4 training & ablation runner |
-| [notebooks/aegis_ctm_kaggle_colab.ipynb](notebooks/aegis_ctm_kaggle_colab.ipynb) | Turnkey Kaggle / Google Colab Jupyter notebook |
+| [scripts/download_datasets.py](scripts/download_datasets.py) | Public dataset downloader & Kaggle/academic catalog (OTRF, BETH, NF-UNSW-NB15, LANL, DARPA TC) |
+| [scripts/build_sample_datasets.py](scripts/build_sample_datasets.py) | Builds rich 9-domain JSONL sample splits + adversarial stress suite + `DATA_CARD.md` |
+| [scripts/train_aegis_ctm.py](scripts/train_aegis_ctm.py) | Detailed GPU training script (AMP, cosine LR, early stopping, plots, per-campaign report, resume) |
+| [scripts/train_ablation_colab.py](scripts/train_ablation_colab.py) | Kaggle / Colab A1–A4 ablation runner |
+| [scripts/eval_purple_suite.py](scripts/eval_purple_suite.py) | Standalone Purple-Team / Adversarial robustness sweep (chaff, poisoning, prompt injection, OTRF) |
+| [data/samples/DATA_CARD.md](data/samples/DATA_CARD.md) | Sample dataset card covering 9 domains, 11 attack families, stress suite & real OTRF sample |
+| [notebooks/aegis_ctm_kaggle_colab.ipynb](notebooks/aegis_ctm_kaggle_colab.ipynb) | Turnkey 8-cell Kaggle / Google Colab Jupyter notebook |
 | [scripts/verify_phase1_math.py](scripts/verify_phase1_math.py) | Zero-dependency mathematical verification suite (stability, taint, SIGReg, conformal) |
 | [tests/test_severity_elastic.py](tests/test_severity_elastic.py) | Unit tests for severity-elastic & anti-evasion guarantees |
 | [tests/test_engine_end_to_end.py](tests/test_engine_end_to_end.py) | End-to-end tests for memory pinning, conformal, QoA, polymorphic & PID-spray |
+| [tests/test_converters_and_samples.py](tests/test_converters_and_samples.py) | Tests for converters, shape extractor, curated & real OTRF sample datasets |
 
 ---
 
