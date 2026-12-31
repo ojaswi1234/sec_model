@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT))
 from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.converters import load_jsonl
 from aegis_ctm.memory import birth_taint
-from aegis_ctm.schema import D_CAP, D_SHAPE, D_TAINT, N_DOMAINS, N_ENTITY_TYPES, N_VERBS
+from aegis_ctm.schema import D_CAP, D_SHAPE, D_TAINT, HIGH_RISK_TAINT_BITS, N_DOMAINS, N_ENTITY_TYPES, N_VERBS
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
 
 
@@ -136,6 +136,7 @@ def load_dataset_splits(args: argparse.Namespace) -> Tuple[List[LabeledEvent], L
         polymorphic=args.polymorphic,
         calib_poison_eps=args.calib_poison_eps,
         sleep_gap_sec=args.sleep_gap_sec,
+        hard_mode=args.hard_mode,
     )
     return splits["train"], splits["calib"], splits["test"]
 
@@ -169,6 +170,7 @@ def events_to_windows(
     }
     for stream in streams:
         last_ts: Dict[int, float] = {}
+        ent_taint: Dict[int, List[float]] = {}
         verb, st, dt_t, dom, cap, shp, taint, phi, lbl, camps, dnames = (
             [], [], [], [], [], [], [], [], [], [], []
         )
@@ -177,6 +179,15 @@ def events_to_windows(
             prev = last_ts.get(e.dst.key_hash, e.timestamp)
             gap = max(0.0, e.timestamp - prev)
             last_ts[e.dst.key_hash] = e.timestamp
+            bt = birth_taint(e, D_TAINT)
+            st_old = ent_taint.get(e.src.key_hash, [0.0] * D_TAINT)
+            dt_old = ent_taint.get(e.dst.key_hash, [0.0] * D_TAINT)
+            cum = [max(dt_old[i] * 0.995, st_old[i] * 0.995, bt[i]) for i in range(D_TAINT)]
+            ent_taint[e.dst.key_hash] = cum
+            ent_taint[e.src.key_hash] = [
+                max(st_old[i] * 0.995, bt[i] if i in HIGH_RISK_TAINT_BITS else 0.0)
+                for i in range(D_TAINT)
+            ]
             verb.append(int(e.verb))
             st.append(int(e.src.entity_type))
             dt_t.append(int(e.dst.entity_type))
@@ -184,7 +195,7 @@ def events_to_windows(
             cap.append(list(e.cap.as_tuple()))
             sv = list(e.shape) if e.shape else [0.0] * D_SHAPE
             shp.append((sv + [0.0] * D_SHAPE)[:D_SHAPE])
-            taint.append(birth_taint(e, D_TAINT))
+            taint.append(cum)
             phi.append(math.log1p(gap / 1e-3))
             lbl.append(item.label)
             camps.append(item.campaign)
@@ -263,7 +274,8 @@ def main() -> None:
     p.add_argument("--test-jsonl", type=str, default="")
     p.add_argument("--tier", choices=["micro", "base", "fleet"], default="base")
     p.add_argument("--loss-mode", choices=["jepa_sigreg", "jepa_vicreg", "recon_ae"], default="jepa_sigreg")
-    p.add_argument("--sigreg-weight", type=float, default=0.5)
+    p.add_argument("--sigreg-weight", type=float, default=5.0)
+    p.add_argument("--ema-momentum", type=float, default=0.96)
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--patience", type=int, default=6)
     p.add_argument("--seq-len", type=int, default=48)
@@ -286,6 +298,7 @@ def main() -> None:
     p.add_argument("--polymorphic", action="store_true")
     p.add_argument("--sleep-gap-sec", type=float, default=0.0)
     p.add_argument("--calib-poison-eps", type=float, default=0.02)
+    p.add_argument("--hard-mode", action="store_true", help="Enable Markov benign workflows & 12% hard admin lookalikes")
     # Output / resume
     p.add_argument("--out-dir", type=str, default="artifacts/train_run")
     p.add_argument("--resume", type=str, default="")
@@ -329,6 +342,7 @@ def main() -> None:
         a_max_fast=tier_cfg["a_max_fast"],
         a_max_slow=tier_cfg["a_max_slow"],
         tau0_sec=tier_cfg["tau_0_sec"],
+        ema_momentum=args.ema_momentum,
         sigreg_weight=args.sigreg_weight,
         loss_mode=args.loss_mode,
     )

@@ -28,7 +28,7 @@ from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.engine import AegisEngine
 from aegis_ctm.memory import birth_taint
 from aegis_ctm.purple import evaluate_stream
-from aegis_ctm.schema import D_SHAPE, D_TAINT
+from aegis_ctm.schema import D_SHAPE, D_TAINT, HIGH_RISK_TAINT_BITS
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
 
 
@@ -38,15 +38,25 @@ def _events_to_windows(
     stride: int,
     torch_mod,
 ) -> Dict[str, object]:
-    """Pack chronological events into [N, T, ...] tensors without shuffling time."""
+    """Pack chronological events with TRUE cumulative causal taint (no future leak!)."""
     n_ev = len(events)
     verb, st, dt_t, dom, cap, shp, taint, phi, lbl = [], [], [], [], [], [], [], [], []
     last_ts: Dict[int, float] = {}
+    ent_taint: Dict[int, List[float]] = {}
     for item in events:
         e = item.event
         prev = last_ts.get(e.dst.key_hash, e.timestamp)
         gap = max(0.0, e.timestamp - prev)
         last_ts[e.dst.key_hash] = e.timestamp
+        bt = birth_taint(e, D_TAINT)
+        st_old = ent_taint.get(e.src.key_hash, [0.0] * D_TAINT)
+        dt_old = ent_taint.get(e.dst.key_hash, [0.0] * D_TAINT)
+        cum = [max(dt_old[i] * 0.995, st_old[i] * 0.995, bt[i]) for i in range(D_TAINT)]
+        ent_taint[e.dst.key_hash] = cum
+        ent_taint[e.src.key_hash] = [
+            max(st_old[i] * 0.995, bt[i] if i in HIGH_RISK_TAINT_BITS else 0.0)
+            for i in range(D_TAINT)
+        ]
         verb.append(int(e.verb))
         st.append(int(e.src.entity_type))
         dt_t.append(int(e.dst.entity_type))
@@ -54,7 +64,7 @@ def _events_to_windows(
         cap.append(list(e.cap.as_tuple()))
         s = list(e.shape) if e.shape else [0.0] * D_SHAPE
         shp.append((s + [0.0] * D_SHAPE)[:D_SHAPE])
-        taint.append(birth_taint(e, D_TAINT))
+        taint.append(cum)
         phi.append(math.log1p(gap / 1e-3))
         lbl.append(item.label)
 
@@ -137,7 +147,7 @@ def run_ablation_variant(
     opt = torch_mod.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     n_train = train_w["verb"].shape[0]
     t0 = time.perf_counter()
-    last_erank = 0.0
+    last_erank = last_erank_x = last_erank_y = 0.0
     last_loss = 0.0
 
     for ep in range(epochs):
@@ -153,6 +163,8 @@ def run_ablation_variant(
             opt.step()
             model.update_ema_target()
             last_erank = float(out["erank_ratio"].item())
+            last_erank_x = float(out["erank_x_ratio"].item())
+            last_erank_y = float(out["erank_y_ratio"].item())
             last_loss = float(out["loss"].item())
 
     train_sec = time.perf_counter() - t0
@@ -185,12 +197,20 @@ def run_ablation_variant(
         save_path.parent.mkdir(parents=True, exist_ok=True)
         torch_mod.save({"config": cfg.__dict__, "state_dict": model.state_dict()}, save_path)
 
+    pos_scores = [s for s, y in zip(test_scores, test_labels) if y == 1]
+    neg_scores = [s for s, y in zip(test_scores, test_labels) if y == 0]
+    mean_pos_e = sum(pos_scores) / max(1, len(pos_scores))
+    mean_neg_e = sum(neg_scores) / max(1, len(neg_scores))
+
     return {
         "variant": name,
         "params": sum(p.numel() for p in model.parameters()),
         "train_sec": round(train_sec, 2),
         "final_loss": round(last_loss, 5),
         "erank_ratio": round(last_erank, 4),
+        "erank_x": round(last_erank_x, 4),
+        "erank_y": round(last_erank_y, 4),
+        "energy_ratio_atk_ben": round(mean_pos_e / max(1e-6, mean_neg_e), 3),
         "pr_auc": round(_pr_auc(test_scores, test_labels), 4),
         "recall_fpr_1e-2": round(_recall_at_fpr(test_scores, test_labels, 1e-2), 4),
         "recall_fpr_1e-3": round(_recall_at_fpr(test_scores, test_labels, 1e-3), 4),
@@ -215,7 +235,7 @@ def main() -> None:
     parser.add_argument("--cpu-only", action="store_true")
     args = parser.parse_args()
 
-    print("=== Generating chronological 9-domain splits (zero leakage) ===")
+    print("=== Generating chronological 10-domain HARD splits (LOTL lookalikes + Markov workflows) ===", flush=True)
     splits = generate_splits(
         seed=42,
         n_train=args.n_train,
@@ -224,6 +244,7 @@ def main() -> None:
         n_attacks_per_kind=10,
         chaff_per_step=args.chaff,
         calib_poison_eps=args.calib_poison_eps,
+        hard_mode=True,
     )
 
     # Pure-Python full streaming reference check (A5/A6 integrated engine)
@@ -250,27 +271,34 @@ def main() -> None:
     calib_w = _events_to_windows(splits["calib"], args.seq_len, stride=args.seq_len, torch_mod=torch)
     test_w = _events_to_windows(splits["test"], args.seq_len, stride=args.seq_len, torch_mod=torch)
 
+    # Make sure SIGReg also uses the scaled 5.0 weight for hard_mode anti-collapse
     variants = [
         ("A1_stateless_no_cap", TorchModelConfig(use_cap=False, use_delta_cfc=False, use_taint=False, loss_mode="recon_ae")),
         ("A2_delta_cfc_recon", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=False, loss_mode="recon_ae")),
         ("A3_delta_cfc_taint_recon", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=True, loss_mode="recon_ae")),
-        ("A4a_jepa_vicreg", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=True, loss_mode="jepa_vicreg")),
-        ("A4b_jepa_sigreg_full", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=True, loss_mode="jepa_sigreg")),
+        ("A4a_jepa_vicreg", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=True, loss_mode="jepa_vicreg", sigreg_weight=1.0)),
+        ("A4b_jepa_sigreg_full", TorchModelConfig(use_cap=True, use_delta_cfc=True, use_taint=True, loss_mode="jepa_sigreg", sigreg_weight=5.0)),
     ]
+
+    out_dir = Path(args.out_dir)
+    if not out_dir.is_absolute():
+        out_dir = ROOT / out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = ROOT / "checkpoints"
 
     results = []
     for name, cfg in variants:
-        ckpt = Path("checkpoints/aegis_ctm_best.pt") if name == "A4b_jepa_sigreg_full" else None
+        ckpt = ckpt_dir / "aegis_ctm_best.pt" if name == "A4b_jepa_sigreg_full" else None
         res = run_ablation_variant(
             name, cfg, train_w, calib_w, test_w,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
             device=device, torch_mod=torch, save_path=ckpt,
         )
         results.append(res)
-        print(res)
+        print(res, flush=True)
+        if name == "A1_stateless_no_cap" and res["pr_auc"] > 0.85:
+            print("[WARN] A1 stateless baseline exceeded PR-AUC 0.85; benchmark marginals may be too easy!", flush=True)
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     payload = {"streaming_engine": eng_metrics.__dict__, "ablations": results, "args": vars(args)}
     (out_dir / "ablation_results.json").write_text(json.dumps(payload, indent=2))
 
@@ -279,14 +307,15 @@ def main() -> None:
         f"- **Device:** `{device}` | **Chaff/step:** `{args.chaff}` | **Poison eps:** `{args.calib_poison_eps}`\n",
         f"- **Full Streaming Engine (with Invariants + Elastic S0–S4):** PR-AUC `{eng_metrics.pr_auc:.4f}`, "
         f"CampaignDet `{eng_metrics.campaign_detection_rate:.1%}`, QoA nodes `{eng_metrics.mean_subgraph_nodes:.1f}`\n",
-        "| Variant | Params | PR-AUC | R@1e-2 | R@1e-3 | R@1e-4 | Gate FPR | Gate Recall | erank/d |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Variant | Params | PR-AUC | R@1e-2 | R@1e-3 | R@1e-4 | Gate FPR | Gate Recall | Atk/Ben E | erank(z/x/y) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in results:
         md.append(
             f"| `{r['variant']}` | {r['params']} | {r['pr_auc']} | {r['recall_fpr_1e-2']} | "
             f"{r['recall_fpr_1e-3']} | {r['recall_fpr_1e-4']} | {r['trimmed_gate_fpr']} | "
-            f"{r['trimmed_gate_recall']} | {r['erank_ratio']} |"
+            f"{r['trimmed_gate_recall']} | {r['energy_ratio_atk_ben']}x | "
+            f"{r['erank_ratio']}/{r['erank_x']}/{r['erank_y']} |"
         )
     (out_dir / "ablation_summary.md").write_text("\n".join(md) + "\n")
     print(f"\nSaved results to {out_dir}/ablation_results.json and ablation_summary.md")

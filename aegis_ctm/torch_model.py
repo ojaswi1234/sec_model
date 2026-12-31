@@ -42,8 +42,8 @@ class TorchModelConfig:
     a_max_fast: float = 0.99
     a_max_slow: float = 0.9999
     tau0_sec: float = 1e-3
-    ema_momentum: float = 0.99
-    sigreg_weight: float = 0.5
+    ema_momentum: float = 0.96
+    sigreg_weight: float = 5.0  # Epps-Pulley CF error is ~0.06 at collapse; 5.0 balances cosine inv_loss!
     sigreg_projections: int = 64
     use_cap: bool = True
     use_delta_cfc: bool = True
@@ -81,9 +81,16 @@ class SIGRegLoss(nn.Module):
             n, d = zf.shape
             if n < 4:
                 return zf.new_tensor(0.0)
-            # Standardize per-dim softly to keep characteristic-function gradients well-scaled
-            dirs = F.normalize(torch.randn(d, self.num_projections, device=zf.device, dtype=torch.float32), dim=0)
-            projs = zf @ dirs
+            # Center & scale softly so Epps-Pulley matches zero-mean N(0, I) even for SiLU/RMSNorm tensors
+            zc = zf - zf.mean(dim=0, keepdim=True)
+            if self.training:
+                raw_dirs = torch.randn(d, self.num_projections, device=zf.device, dtype=torch.float32)
+            else:
+                # Deterministic projections in eval mode so val_loss early stopping is noise-free!
+                gen = torch.Generator(device=zf.device).manual_seed(12345)
+                raw_dirs = torch.randn(d, self.num_projections, device=zf.device, dtype=torch.float32, generator=gen)
+            dirs = F.normalize(raw_dirs, dim=0)
+            projs = zc @ dirs
             angles = projs.unsqueeze(-1) * self.xis.view(1, 1, -1)
             ecf_real = angles.cos().mean(dim=0)
             ecf_imag = angles.sin().mean(dim=0)
@@ -261,12 +268,16 @@ class AegisCTMTorch(nn.Module):
         for p in self.tgt_head.parameters():
             p.requires_grad_(False)
 
-        # Predictor uses ONLY pre-event state z_{t-1}, delta-t, and entity types/domain
+        # Predictor uses pre-event state z_{t-1}, delta-t, and transition header (verb, types, domain).
+        # It still NEVER sees the attacker's raw payload shape or cap flags!
+        pred_in_dim = cfg.d_latent + 1 + cfg.n_entity_types * 2 + cfg.n_domains + cfg.n_verbs
         self.predictor = nn.Sequential(
-            nn.Linear(cfg.d_latent + 1 + cfg.n_entity_types * 2 + cfg.n_domains, cfg.d_model),
+            nn.Linear(pred_in_dim, cfg.d_model),
             nn.SiLU(),
             nn.Linear(cfg.d_model, cfg.d_latent),
         )
+        self.z_norm = nn.LayerNorm(cfg.d_latent, elementwise_affine=False)
+        self.x_norm = nn.LayerNorm(cfg.d_model, elementwise_affine=False)
         self.recon_decoder = nn.Sequential(
             nn.Linear(cfg.d_latent, cfg.d_model),
             nn.SiLU(),
@@ -317,15 +328,21 @@ class AegisCTMTorch(nn.Module):
             a_max_slow_override=a_max_slow_override,
         )
         ctx_in = torch.cat([o_pre, taint_prev.float()], dim=-1) if self.cfg.use_taint else o_pre
-        z = self.ctx_head(ctx_in)
+        z = self.z_norm(self.ctx_head(ctx_in).float())
         y_h = self.tgt_encoder(verb, src_type, dst_type, domain, cap, shape, taint_curr).float()
         y_in = torch.cat([y_h, taint_curr.float()], dim=-1) if self.cfg.use_taint else y_h
-        y = self.tgt_head(y_in)
+        y = F.normalize(self.tgt_head(y_in).float(), dim=-1, eps=1e-6)
         st_oh = F.one_hot(src_type, self.cfg.n_entity_types).float()
         dt_oh = F.one_hot(dst_type, self.cfg.n_entity_types).float()
         dom_oh = F.one_hot(domain, self.cfg.n_domains).float()
-        y_hat = self.predictor(torch.cat([z.float(), phi_dt.float(), st_oh, dt_oh, dom_oh], dim=-1)).float()
-        energy = (y_hat - y.float()).pow(2).mean(dim=-1)
+        v_oh = F.one_hot(verb, self.cfg.n_verbs).float()
+        y_hat = F.normalize(
+            self.predictor(torch.cat([z, phi_dt.float(), st_oh, dt_oh, dom_oh, v_oh], dim=-1)).float(),
+            dim=-1,
+            eps=1e-6,
+        )
+        # Scale-invariant cosine surprise in [0, 2] (prevents norm-shrinkage inversion!)
+        energy = 1.0 - (y_hat * y).sum(dim=-1)
         rollout = self.rollout_head(z.float()).view(verb.shape[0], self.cfg.rollout_steps, self.cfg.d_cap)
         return {
             "energy": energy,
@@ -378,7 +395,7 @@ class AegisCTMTorch(nn.Module):
             ctx_in = torch.cat([o_seq, taint_prev], dim=-1)
         else:
             ctx_in = o_seq
-        z_seq = self.ctx_head(ctx_in)  # [B, T, d_latent]
+        z_seq = self.z_norm(self.ctx_head(ctx_in).float())  # [B, T, d_latent], well-scaled for SIGReg!
 
         # Target representation of event t produced by EMA target encoder + target head
         with torch.no_grad():
@@ -395,18 +412,20 @@ class AegisCTMTorch(nn.Module):
                 y_in = torch.cat([y_h, batch["taint"].float()], dim=-1)
             else:
                 y_in = y_h
-            y_seq = self.tgt_head(y_in)
+            y_seq = F.normalize(self.tgt_head(y_in).float(), dim=-1, eps=1e-6)
 
         st_oh = F.one_hot(batch["src_type"], self.cfg.n_entity_types).float()
         dt_oh = F.one_hot(batch["dst_type"], self.cfg.n_entity_types).float()
         dom_oh = F.one_hot(batch["domain"], self.cfg.n_domains).float()
-        pred_in = torch.cat([z_seq.float(), batch["phi_dt"].float().unsqueeze(-1), st_oh, dt_oh, dom_oh], dim=-1)
-        y_hat = self.predictor(pred_in).float()
+        v_oh = F.one_hot(batch["verb"], self.cfg.n_verbs).float()
+        pred_in = torch.cat([z_seq, batch["phi_dt"].float().unsqueeze(-1), st_oh, dt_oh, dom_oh, v_oh], dim=-1)
+        y_hat = F.normalize(self.predictor(pred_in).float(), dim=-1, eps=1e-6)
 
-        jepa_err = (y_hat - y_seq.float()).pow(2).mean(dim=-1)  # [B, T]
-        z_flat = z_seq.float().reshape(-1, self.cfg.d_latent)
-        x_flat = x_seq.float().reshape(-1, self.cfg.d_model)
-        y_flat = y_seq.float().reshape(-1, self.cfg.d_latent)
+        # Scale-invariant cosine prediction surprise in [0, 2] (eliminates A4a PR-AUC=0.1883 inversion!)
+        jepa_err = 1.0 - (y_hat * y_seq).sum(dim=-1)  # [B, T]
+        z_flat = z_seq.reshape(-1, self.cfg.d_latent)
+        x_flat = self.x_norm(x_seq.float()).reshape(-1, self.cfg.d_model)
+        y_flat = y_seq.reshape(-1, self.cfg.d_latent)
 
         if self.cfg.loss_mode == "jepa_sigreg":
             inv_loss = jepa_err.mean()

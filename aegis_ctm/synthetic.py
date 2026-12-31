@@ -32,19 +32,36 @@ class LabeledEvent:
 
 
 def _shape(rng: random.Random, *, high_entropy: bool = False, encoded: bool = False) -> Tuple[float, ...]:
-    ent = rng.uniform(0.78, 0.98) if high_entropy else rng.uniform(0.25, 0.58)
-    length = rng.uniform(0.6, 1.0) if high_entropy else rng.uniform(0.1, 0.45)
-    enc = rng.uniform(0.7, 1.0) if encoded else rng.uniform(0.0, 0.15)
+    ent = rng.uniform(0.65, 0.96) if high_entropy else rng.uniform(0.25, 0.62)
+    length = rng.uniform(0.45, 0.95) if high_entropy else rng.uniform(0.10, 0.50)
+    enc = rng.uniform(0.55, 0.98) if encoded else rng.uniform(0.0, 0.20)
     return (
         length,
         ent,
         enc,
-        rng.uniform(0.0, 0.3 if not high_entropy else 0.9),
-        *[rng.gauss(0.0, 0.1) for _ in range(12)],
+        rng.uniform(0.0, 0.35 if not high_entropy else 0.85),
+        *[rng.gauss(0.0, 0.1) for _ in range(16)],
     )
 
 
-def _benign_event(rng: random.Random, event_id: int, ts: float, host_pool: int) -> LabeledEvent:
+_BENIGN_WORKFLOWS = (
+    (Verb.DNS_QUERY, Verb.CONNECT, Verb.READ, Verb.WRITE),
+    (Verb.AUTH, Verb.INVOKE_TOOL, Verb.READ),
+    (Verb.SPAWN, Verb.READ, Verb.WRITE),
+    (Verb.FUNDS_TRANSFER, Verb.WEBHOOK_CALLBACK),
+)
+
+
+def _benign_event(
+    rng: random.Random,
+    event_id: int,
+    ts: float,
+    host_pool: int,
+    *,
+    hard_lookalike: bool = False,
+    forced_verb: Optional[Verb] = None,
+    forced_src: Optional[int] = None,
+) -> LabeledEvent:
     domain = rng.choice(
         [
             Domain.OS_ENDPOINT,
@@ -57,14 +74,23 @@ def _benign_event(rng: random.Random, event_id: int, ts: float, host_pool: int) 
             Domain.PAYMENT_RAIL_BFSI,
         ]
     )
-    src_h = 1000 + rng.randrange(host_pool)
+    src_h = forced_src if forced_src is not None else (1000 + rng.randrange(host_pool))
     dst_h = 2000 + rng.randrange(host_pool)
-    verb = rng.choice([Verb.READ, Verb.WRITE, Verb.CONNECT, Verb.DNS_QUERY, Verb.AUTH, Verb.INVOKE_TOOL])
+    verb = forced_verb if forced_verb is not None else rng.choice(
+        [Verb.READ, Verb.WRITE, Verb.CONNECT, Verb.DNS_QUERY, Verb.AUTH, Verb.INVOKE_TOOL]
+    )
+    # Hard benign lookalikes mimic legitimate admins, CI builds, backups & encrypted HTTPS uploads!
+    # Prevents trivial stateless constant-mean predictors (A1) from cheating PR-AUC=1.0!
+    is_admin_lookalike = hard_lookalike and rng.random() < 0.12
     cap = CapabilityCoords(
-        priv_src=rng.uniform(0.2, 0.5),
-        priv_dst=rng.uniform(0.2, 0.5),
-        trust_src=rng.uniform(0.6, 0.9),
-        trust_dst=rng.uniform(0.6, 0.9),
+        priv_src=rng.uniform(0.5, 0.9) if is_admin_lookalike else rng.uniform(0.2, 0.5),
+        priv_dst=rng.uniform(0.6, 0.95) if is_admin_lookalike else rng.uniform(0.2, 0.5),
+        trust_src=rng.uniform(0.6, 0.95),
+        trust_dst=rng.uniform(0.1, 0.4) if (is_admin_lookalike and verb == Verb.CONNECT) else rng.uniform(0.6, 0.9),
+        is_egress=1.0 if (is_admin_lookalike and verb == Verb.CONNECT) else 0.0,
+        is_elevated_exec=1.0 if (is_admin_lookalike and verb in (Verb.SPAWN, Verb.READ)) else 0.0,
+        is_encoded_or_packed=1.0 if (is_admin_lookalike and rng.random() < 0.5) else 0.0,
+        touches_cred=1.0 if (is_admin_lookalike and verb == Verb.AUTH) else 0.0,
         is_ai_tool_boundary=1.0 if domain == Domain.AI_AGENT_MCP else 0.0,
     )
     etype_src = EntityType.AI_AGENT if domain == Domain.AI_AGENT_MCP else EntityType.PROCESS
@@ -76,14 +102,14 @@ def _benign_event(rng: random.Random, event_id: int, ts: float, host_pool: int) 
         dst=EntityRef(dst_h, etype_dst, role_id=dst_h % 6, criticality=rng.uniform(0.7, 1.0)),
         verb=verb,
         cap=cap,
-        shape=_shape(rng),
+        shape=_shape(rng, high_entropy=is_admin_lookalike, encoded=is_admin_lookalike),
         timestamp=ts,
         ingest_time=ts + rng.uniform(0.0, 0.05),
         domain=domain,
         observability_confidence=1.0,
         event_id=event_id,
     )
-    return LabeledEvent(ev, label=0, campaign="benign")
+    return LabeledEvent(ev, label=0, campaign="benign_admin" if is_admin_lookalike else "benign")
 
 
 def _attack_campaign(
@@ -202,32 +228,54 @@ def generate_splits(
     calib_poison_eps: float = 0.0,
     pid_spray_count: int = 0,
     sleep_gap_sec: float = 0.0,
+    hard_mode: bool = False,
 ) -> Dict[str, List[LabeledEvent]]:
-    """Produce strictly chronological train / calib / test splits (zero leakage)."""
+    """Produce strictly chronological train / calib / test splits (zero leakage).
+
+    When ``hard_mode=True``, injects realistic Markov benign workflows AND 12%
+    hard benign admin/CI/backup lookalikes so stateless baselines (A1) cannot
+    cheat single-event marginals.
+    """
     rng = random.Random(seed)
     ts = 1_700_000_000.0
     eid = 0
 
+    def _emit_benign_stream(target: List[LabeledEvent], count: int) -> None:
+        nonlocal ts, eid
+        if not hard_mode:
+            for _ in range(count):
+                ts += rng.uniform(0.05, 0.5)
+                target.append(_benign_event(rng, eid, ts, host_pool))
+                eid += 1
+            return
+        emitted = 0
+        while emitted < count:
+            wf = rng.choice(_BENIGN_WORKFLOWS)
+            actor = 1000 + rng.randrange(host_pool)
+            for v in wf:
+                if emitted >= count:
+                    break
+                ts += rng.uniform(0.05, 0.4)
+                target.append(
+                    _benign_event(rng, eid, ts, host_pool, hard_lookalike=True, forced_verb=v, forced_src=actor)
+                )
+                eid += 1
+                emitted += 1
+
     train: List[LabeledEvent] = []
-    for _ in range(n_train):
-        ts += rng.uniform(0.05, 0.5)
-        train.append(_benign_event(rng, eid, ts, host_pool))
-        eid += 1
+    _emit_benign_stream(train, n_train)
 
     # Gap simulating future calibration day
     ts += 3600.0
     calib: List[LabeledEvent] = []
     n_poison = int(calib_poison_eps * n_calib)
-    for i in range(n_calib):
+    for i in range(n_poison):
         ts += rng.uniform(0.05, 0.5)
-        if i < n_poison:
-            chain = _attack_campaign(rng, "apt_exfil", eid, ts)
-            calib.append(chain[-1])
-            eid += len(chain)
-            ts = chain[-1].event.timestamp
-        else:
-            calib.append(_benign_event(rng, eid, ts, host_pool))
-            eid += 1
+        chain = _attack_campaign(rng, "apt_exfil", eid, ts)
+        calib.append(chain[-1])
+        eid += len(chain)
+        ts = chain[-1].event.timestamp
+    _emit_benign_stream(calib, max(0, n_calib - n_poison))
 
     # Gap simulating future unseen test window
     ts += 3600.0
@@ -255,22 +303,23 @@ def generate_splits(
     rng.shuffle(kind_queue)
     slot_map = {pos: kind_queue[i] for i, pos in enumerate(attack_slots) if i < len(kind_queue)}
 
-    for i in range(n_test_benign):
-        ts += rng.uniform(0.05, 0.5)
-        test.append(_benign_event(rng, eid, ts, host_pool))
-        eid += 1
+    # Build test benign stream with the EXACT SAME workflow distribution as train/calib (no shift!)
+    test_benign: List[LabeledEvent] = []
+    _emit_benign_stream(test_benign, n_test_benign)
+    for i, b_item in enumerate(test_benign):
+        test.append(b_item)
         if i in slot_map:
             chain = _attack_campaign(
                 rng,
                 slot_map[i],
                 eid,
-                ts,
+                b_item.event.timestamp + 0.01,
                 chaff_per_step=chaff_per_step,
                 polymorphic=polymorphic,
                 sleep_gap_sec=sleep_gap_sec,
             )
             test.extend(chain)
             eid += len(chain)
-            ts = chain[-1].event.timestamp
+            ts = max(ts, chain[-1].event.timestamp)
 
     return {"train": train, "calib": calib, "test": test}
