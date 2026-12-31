@@ -1,0 +1,23 @@
+[project]
+name = "aegis-ctm"
+version = "0.2.0a1"
+description = "Severity-adaptive Causal Test-Time-Memory Joint-Embedding Architecture for Blue/Purple cyber defense"
+readme = "README.md"
+requires-python = ">=3.11"
+# Core runtime stays zero-dependency for edge, IoT, ARM64, and air-gapped portability.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+ml = ["numpy>=2.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["aegis_ctm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
