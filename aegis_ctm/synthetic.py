@@ -54,6 +54,7 @@ def _benign_event(rng: random.Random, event_id: int, ts: float, host_pool: int) 
             Domain.AI_AGENT_MCP,
             Domain.OT_ICS_IOT_MOBILE,
             Domain.SUPPLY_CHAIN_CICD,
+            Domain.PAYMENT_RAIL_BFSI,
         ]
     )
     src_h = 1000 + rng.randrange(host_pool)

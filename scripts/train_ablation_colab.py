@@ -28,6 +28,7 @@ from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.engine import AegisEngine
 from aegis_ctm.memory import birth_taint
 from aegis_ctm.purple import evaluate_stream
+from aegis_ctm.schema import D_SHAPE, D_TAINT
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
 
 
@@ -51,9 +52,9 @@ def _events_to_windows(
         dt_t.append(int(e.dst.entity_type))
         dom.append(int(e.domain))
         cap.append(list(e.cap.as_tuple()))
-        s = list(e.shape) if e.shape else [0.0] * 16
-        shp.append((s + [0.0] * 16)[:16])
-        taint.append(birth_taint(e, 16))
+        s = list(e.shape) if e.shape else [0.0] * D_SHAPE
+        shp.append((s + [0.0] * D_SHAPE)[:D_SHAPE])
+        taint.append(birth_taint(e, D_TAINT))
         phi.append(math.log1p(gap / 1e-3))
         lbl.append(item.label)
 

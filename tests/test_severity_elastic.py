@@ -122,7 +122,7 @@ def test_blast_radius_scoped_never_global_storm() -> None:
         has_sensitive_taint=True,
     )
     assert pol_neighbor.tier >= SeverityTier.S2_ELEVATED
-    assert pol_neighbor.conformal_alpha_mult >= 5.0
+    assert pol_neighbor.conformal_alpha_mult >= 3.0
 
     # Completely unrelated clean host 999 -> 1000 stays quiet S0!
     pol_clean, _ = ctrl.step(

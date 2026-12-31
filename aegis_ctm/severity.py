@@ -1,22 +1,20 @@
-"""Severity-Adaptive Elastic Defense Controller for Aegis-CTM.
+"""Severity-Adaptive Elastic Defense Controller for Aegis-CTM (v0.3).
 
-Computes an entity- and neighborhood-scoped severity field Sigma(v, t) in [0, 1]
-with:
-  - Asset-criticality weighting + hard symbolic override
-  - Asymmetric continuous-time hysteresis (defeats sleep-to-reset attacks)
-  - Causal blast-radius coupling (local -> tainted neighbors, never global storm)
-  - Six elastic control axes: compute depth, memory retention, attribution K,
-    active sensing demand, scoped conformal FPR multiplier, adaptation freeze
-  - Per-window compute-budget cap prioritizing high-value assets (defeats
-    severity-fatigue / alert-storm DoS)
-  - Swarm fan-in & epistemic blind-spot signals
+Fixes all P0/P1 audit issues:
+  - Monotonic ``last_time = max(last_time, timestamp)`` (defeats clock-rollback
+    hysteresis wipeout S3 -> S0!).
+  - Bounded LRU ``_states`` table & capped ``recent_sources`` (defeats OOM DoS).
+  - Safer ``conformal_alpha_mult`` scaling (1, 1.5, 3, 6, 10) preventing 48% benign
+    alert floods at S4 while still boosting local recall.
+  - Explicit backward-clock skew tamper flagging.
 """
 
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Set, Tuple
 
 from .invariants import InvariantHit
 from .schema import ComputeDepth, SensingDemand, SeverityTier
@@ -43,20 +41,18 @@ def _invariant_floor(hits: List[InvariantHit]) -> float:
 
 @dataclass(frozen=True)
 class ElasticPolicy:
-    """Dynamic compute, memory, sensing, calibration, and safety knobs for one event."""
-
     tier: SeverityTier
     sigma: float
     compute_depth: ComputeDepth
-    a_max_decay: float  # Stretches retention horizon during incidents
-    attr_ring_k: int  # Expands causal attribution buffer during incidents
-    sensing_demand: SensingDemand  # Feedback signal to OS/eBPF/net/AI sensor
-    conformal_alpha_mult: float  # Scoped strictly to tainted neighborhood
-    freeze_baseline_update: bool  # Self-preservation against mid-breach poisoning
-    pin_entity_memory: bool  # Prevents eviction under PID-spray DoS
-    recommend_deception: bool  # Suggests low-risk honeytoken/trap deployment
-    rollout_horizon: int  # 0 at S0, up to 5 anticipatory steps at S4
-    budget_throttled: bool = False  # True if capped by alert-storm DoS budget
+    a_max_decay: float
+    attr_ring_k: int
+    sensing_demand: SensingDemand
+    conformal_alpha_mult: float
+    freeze_baseline_update: bool
+    pin_entity_memory: bool
+    recommend_deception: bool
+    rollout_horizon: int
+    budget_throttled: bool = False
 
 
 def policy_for_tier(
@@ -65,84 +61,17 @@ def policy_for_tier(
     *,
     budget_throttled: bool = False,
 ) -> ElasticPolicy:
-    """Map severity tier to concrete elastic control parameters."""
     if tier == SeverityTier.S0_AMBIENT:
-        return ElasticPolicy(
-            tier=tier,
-            sigma=sigma,
-            compute_depth=ComputeDepth.FAST_PATH,
-            a_max_decay=0.99,
-            attr_ring_k=4,
-            sensing_demand=SensingDemand.COARSE,
-            conformal_alpha_mult=1.0,
-            freeze_baseline_update=False,
-            pin_entity_memory=False,
-            recommend_deception=False,
-            rollout_horizon=0,
-            budget_throttled=budget_throttled,
-        )
+        return ElasticPolicy(tier, sigma, ComputeDepth.FAST_PATH, 0.99, 4, SensingDemand.COARSE, 1.0, False, False, False, 0, budget_throttled)
     if tier == SeverityTier.S1_WATCH:
-        return ElasticPolicy(
-            tier=tier,
-            sigma=sigma,
-            compute_depth=ComputeDepth.STANDARD,
-            a_max_decay=0.995,
-            attr_ring_k=8,
-            sensing_demand=SensingDemand.STANDARD,
-            conformal_alpha_mult=2.0,
-            freeze_baseline_update=False,
-            pin_entity_memory=False,
-            recommend_deception=False,
-            rollout_horizon=1,
-            budget_throttled=budget_throttled,
-        )
+        return ElasticPolicy(tier, sigma, ComputeDepth.STANDARD, 0.995, 8, SensingDemand.STANDARD, 1.5, False, False, False, 1, budget_throttled)
     if tier == SeverityTier.S2_ELEVATED:
-        return ElasticPolicy(
-            tier=tier,
-            sigma=sigma,
-            compute_depth=ComputeDepth.STANDARD_PLUS,
-            a_max_decay=0.999,
-            attr_ring_k=16,
-            sensing_demand=SensingDemand.DETAILED,
-            conformal_alpha_mult=5.0,
-            freeze_baseline_update=True,
-            pin_entity_memory=True,
-            recommend_deception=True,
-            rollout_horizon=2,
-            budget_throttled=budget_throttled,
-        )
+        return ElasticPolicy(tier, sigma, ComputeDepth.STANDARD_PLUS, 0.999, 16, SensingDemand.DETAILED, 3.0, True, True, True, 2, budget_throttled)
     if tier == SeverityTier.S3_HIGH:
         depth = ComputeDepth.STANDARD_PLUS if budget_throttled else ComputeDepth.DEEP
-        return ElasticPolicy(
-            tier=tier,
-            sigma=sigma,
-            compute_depth=depth,
-            a_max_decay=0.9999,
-            attr_ring_k=32,
-            sensing_demand=SensingDemand.FULL,
-            conformal_alpha_mult=15.0,
-            freeze_baseline_update=True,
-            pin_entity_memory=True,
-            recommend_deception=True,
-            rollout_horizon=1 if budget_throttled else 3,
-            budget_throttled=budget_throttled,
-        )
-    # S4_CRITICAL
+        return ElasticPolicy(tier, sigma, depth, 0.9999, 32, SensingDemand.FULL, 6.0, True, True, True, 1 if budget_throttled else 3, budget_throttled)
     depth = ComputeDepth.DEEP if budget_throttled else ComputeDepth.FORENSIC_MAX
-    return ElasticPolicy(
-        tier=tier,
-        sigma=sigma,
-        compute_depth=depth,
-        a_max_decay=0.99999,
-        attr_ring_k=128,
-        sensing_demand=SensingDemand.CAPTURE_ALL,
-        conformal_alpha_mult=40.0,
-        freeze_baseline_update=True,
-        pin_entity_memory=True,
-        recommend_deception=True,
-        rollout_horizon=2 if budget_throttled else 5,
-        budget_throttled=budget_throttled,
-    )
+    return ElasticPolicy(tier, sigma, depth, 0.99999, 128, SensingDemand.CAPTURE_ALL, 10.0, True, True, True, 2 if budget_throttled else 5, budget_throttled)
 
 
 @dataclass
@@ -155,15 +84,14 @@ class _EntitySeverityState:
 
 
 class SeverityAdaptiveController:
-    """Stateful, hysteresis-damped, DoS-capped elastic severity controller."""
+    """Bounded, monotonic-clock, hysteresis-damped, DoS-capped elastic controller."""
 
-    # Slow cool-down half-lives (seconds) prevent sleep-to-reset evasion.
     _COOLDOWN_HALF_LIFE_SEC: Dict[SeverityTier, float] = {
         SeverityTier.S0_AMBIENT: 10.0,
         SeverityTier.S1_WATCH: 120.0,
-        SeverityTier.S2_ELEVATED: 1800.0,  # 30 min
-        SeverityTier.S3_HIGH: 14400.0,  # 4 hr
-        SeverityTier.S4_CRITICAL: 86400.0,  # 24 hr (or explicit analyst reset)
+        SeverityTier.S2_ELEVATED: 1800.0,
+        SeverityTier.S3_HIGH: 14400.0,
+        SeverityTier.S4_CRITICAL: 86400.0,
     }
 
     def __init__(
@@ -174,22 +102,38 @@ class SeverityAdaptiveController:
         swarm_window_sec: float = 30.0,
         swarm_threshold: int = 8,
         deep_budget_per_sec: int = 50,
+        max_states: int = 65536,
+        max_recent_sources: int = 64,
     ) -> None:
         self.alpha_up = alpha_up
         self.spread_kappa = spread_kappa
         self.swarm_window_sec = swarm_window_sec
         self.swarm_threshold = swarm_threshold
         self.deep_budget_per_sec = deep_budget_per_sec
-        self._states: Dict[int, _EntitySeverityState] = {}
+        self.max_states = max(64, max_states)
+        self.max_recent_sources = max(8, max_recent_sources)
+        self._states: OrderedDict[int, _EntitySeverityState] = OrderedDict()
         self._budget_bucket: int = -1
         self._deep_used_in_bucket: int = 0
+
+    def _get_or_create(self, key: int, ts: float) -> _EntitySeverityState:
+        st = self._states.get(key)
+        if st is not None:
+            self._states.move_to_end(key)
+            return st
+        if len(self._states) >= self.max_states:
+            # Prefer evicting lowest-sigma oldest entry so active incidents persist
+            victim = min(list(self._states.items())[:64], key=lambda kv: kv[1].sigma)[0]
+            self._states.pop(victim, None)
+        st = _EntitySeverityState(last_time=ts, fanin_window_start=ts)
+        self._states[key] = st
+        return st
 
     def _decay(self, state: _EntitySeverityState, now: float) -> float:
         dt = max(0.0, now - state.last_time)
         if dt == 0.0 or state.sigma <= 0.0:
             return state.sigma
-        tier = tier_from_score(state.sigma)
-        half_life = self._COOLDOWN_HALF_LIFE_SEC[tier]
+        half_life = self._COOLDOWN_HALF_LIFE_SEC[tier_from_score(state.sigma)]
         lam = math.log(2.0) / half_life
         return state.sigma * math.exp(-lam * dt)
 
@@ -197,20 +141,17 @@ class SeverityAdaptiveController:
         if now - state.fanin_window_start > self.swarm_window_sec:
             state.fanin_window_start = now
             state.recent_sources.clear()
-        state.recent_sources.add(src_hash)
+        if len(state.recent_sources) < self.max_recent_sources:
+            state.recent_sources.add(src_hash)
         count = len(state.recent_sources)
         if count <= 2:
             return 0.0
-        # Smooth saturation approaching 1.0 as distinct sources exceed swarm_threshold
         return min(1.0, (count - 2) / max(1, self.swarm_threshold))
 
     def _check_deep_budget(self, now: float, asset_criticality: float, is_symbolic_critical: bool) -> bool:
-        """Returns True if throttled by alert-storm DoS compute cap.
-
-        Critical symbolic violations or high-value assets bypass throttling.
-        """
-        bucket = int(now)
-        if bucket != self._budget_bucket:
+        bucket = int(max(0.0, now))
+        # Monotonic bucket guard prevents timestamp jitter from resetting the budget!
+        if bucket > self._budget_bucket:
             self._budget_bucket = bucket
             self._deep_used_in_bucket = 0
         if is_symbolic_critical or asset_criticality >= 1.2:
@@ -235,24 +176,20 @@ class SeverityAdaptiveController:
         has_sensitive_taint: bool = False,
         event_time_skew_sec: float = 0.0,
     ) -> Tuple[ElasticPolicy, float]:
-        """Advance severity field for transition src -> dst and return (policy, clock_skew_flag)."""
-        src_state = self._states.setdefault(src_hash, _EntitySeverityState(last_time=timestamp))
-        dst_state = self._states.setdefault(dst_hash, _EntitySeverityState(last_time=timestamp))
+        src_state = self._get_or_create(src_hash, timestamp)
+        dst_state = self._get_or_create(dst_hash, timestamp)
 
-        # 1) Decay existing states using slow tier-dependent half-lives
-        src_sigma = self._decay(src_state, timestamp)
-        dst_sigma_prev = self._decay(dst_state, timestamp)
+        # Detect backward clock rollback tamper attempt (never roll last_time back!)
+        backward_rollback = timestamp < dst_state.last_time - 5.0
+        eff_now = max(dst_state.last_time, timestamp)
 
-        # 2) Swarm fan-in detection (distributed low-volume probes on target)
-        swarm_signal = self._update_fanin(dst_state, src_hash, timestamp)
+        src_sigma = self._decay(src_state, max(src_state.last_time, timestamp))
+        dst_sigma_prev = self._decay(dst_state, eff_now)
 
-        # 3) Epistemic blind-spot awareness (missing telemetry never means safe)
+        swarm_signal = self._update_fanin(dst_state, src_hash, eff_now)
         blindspot_bonus = 0.25 * max(0.0, 1.0 - max(0.0, min(1.0, observability_confidence)))
+        skew_flag = 1.0 if (abs(event_time_skew_sec) > 300.0 or backward_rollback) else 0.0
 
-        # 4) Dual-clock skew tamper indicator (log backdating / replay / clock spoof)
-        skew_flag = 1.0 if abs(event_time_skew_sec) > 300.0 else 0.0
-
-        # 5) Combine evidence; cap pure unauthenticated probe noise unless crossing boundary/taint
         inv_floor = _invariant_floor(hits)
         raw_evidence = max(
             0.0,
@@ -266,8 +203,6 @@ class SeverityAdaptiveController:
         )
         weighted = max(0.0, min(1.0, raw_evidence * max(0.25, min(1.5, asset_criticality))))
 
-        # Probe-noise ceiling: junk scans that don't cross trust boundary, carry taint,
-        # or trigger symbolic invariants cannot force S4 breach mode on low-value assets.
         if (
             not crosses_trust_boundary
             and not has_sensitive_taint
@@ -276,11 +211,9 @@ class SeverityAdaptiveController:
         ):
             weighted = min(weighted, 0.55)
 
-        # 6) Causal blast-radius coupling (local -> tainted neighbor ONLY, never global!)
         coupled_from_src = self.spread_kappa * src_sigma if (crosses_trust_boundary or has_sensitive_taint) else 0.0
         candidate = max(weighted, inv_floor, coupled_from_src)
 
-        # 7) Asymmetric hysteresis update
         if inv_floor >= 0.80:
             new_sigma = max(dst_sigma_prev, inv_floor)
         elif candidate >= dst_sigma_prev:
@@ -289,20 +222,20 @@ class SeverityAdaptiveController:
             new_sigma = dst_sigma_prev
 
         dst_state.sigma = max(0.0, min(1.0, new_sigma))
-        dst_state.last_time = timestamp
+        dst_state.last_time = eff_now
         dst_state.peak_sigma = max(dst_state.peak_sigma, dst_state.sigma)
-        src_state.sigma = src_sigma
-        src_state.last_time = timestamp
+        if src_hash != dst_hash:
+            src_state.sigma = src_sigma
+            src_state.last_time = max(src_state.last_time, timestamp)
 
         tier = tier_from_score(dst_state.sigma)
         throttled = False
         if tier in (SeverityTier.S3_HIGH, SeverityTier.S4_CRITICAL):
-            throttled = self._check_deep_budget(timestamp, asset_criticality, inv_floor >= 0.80)
-
+            throttled = self._check_deep_budget(eff_now, asset_criticality, inv_floor >= 0.80)
         return policy_for_tier(tier, dst_state.sigma, budget_throttled=throttled), skew_flag
 
     def get_sigma(self, entity_hash: int, now: float) -> float:
         st = self._states.get(entity_hash)
         if st is None:
             return 0.0
-        return self._decay(st, now)
+        return self._decay(st, max(st.last_time, now))

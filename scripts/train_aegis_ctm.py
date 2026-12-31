@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.converters import load_jsonl
 from aegis_ctm.memory import birth_taint
+from aegis_ctm.schema import D_CAP, D_SHAPE, D_TAINT, N_DOMAINS, N_ENTITY_TYPES, N_VERBS
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
 
 
@@ -181,9 +182,9 @@ def events_to_windows(
             dt_t.append(int(e.dst.entity_type))
             dom.append(int(e.domain))
             cap.append(list(e.cap.as_tuple()))
-            sv = list(e.shape) if e.shape else [0.0] * 16
-            shp.append((sv + [0.0] * 16)[:16])
-            taint.append(birth_taint(e, 16))
+            sv = list(e.shape) if e.shape else [0.0] * D_SHAPE
+            shp.append((sv + [0.0] * D_SHAPE)[:D_SHAPE])
+            taint.append(birth_taint(e, D_TAINT))
             phi.append(math.log1p(gap / 1e-3))
             lbl.append(item.label)
             camps.append(item.campaign)
@@ -315,6 +316,12 @@ def main() -> None:
 
     tier_cfg = json.loads((ROOT / "configs" / "aegis_tiers.json").read_text())["tiers"][args.tier]
     cfg = TorchModelConfig(
+        n_verbs=N_VERBS,
+        n_entity_types=N_ENTITY_TYPES,
+        n_domains=N_DOMAINS,
+        d_cap=D_CAP,
+        d_shape=D_SHAPE,
+        d_taint=D_TAINT,
         d_model=tier_cfg["d_model"],
         d_key=tier_cfg["d_key"],
         d_val=tier_cfg["d_val"],

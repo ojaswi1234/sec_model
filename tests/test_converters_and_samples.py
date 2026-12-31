@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_shape_features_bounded_and_capped() -> None:
     short = extract_shape_features("ls -la /tmp")
     huge = extract_shape_features("A" * 50000 + "|;base64==" + "B" * 50000)
-    assert len(short) == 16 and len(huge) == 16
+    assert len(short) == 20 and len(huge) == 20
     assert all(0.0 <= x <= 1.0 for x in short)
     assert all(0.0 <= x <= 1.0 for x in huge)
 

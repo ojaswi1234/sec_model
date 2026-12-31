@@ -1,7 +1,8 @@
-"""Canonical OCSF-aligned capability-boundary event schema for Aegis-CTM.
+"""Canonical OCSF-aligned capability-boundary event schema for Aegis-CTM (v0.4).
 
-Zero external dependencies so this schema runs natively on constrained edge/ARM64
-environments and serves as the stable contract across Phases 1-5.
+Adds Indian BFSI / payment-rail / UPI / IMPS / AePS / Android APK / webhook /
+maker-checker / mule-network / RBI RAAI 2026 governance ontology while staying
+zero-dependency and strictly bounded.
 """
 
 from __future__ import annotations
@@ -9,6 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Optional, Tuple
+
+D_CAP = 32
+D_SHAPE = 20
+D_TAINT = 32
+N_VERBS = 28
+N_ENTITY_TYPES = 20
+N_DOMAINS = 10
 
 
 class EntityType(IntEnum):
@@ -22,6 +30,18 @@ class EntityType(IntEnum):
     TOOL_MCP = 7
     HOST = 8
     REGISTRY = 9
+    # v0.3 AI / Cloud / CI / Edge
+    MEMORY_STORE = 10
+    RULES_CONFIG = 11
+    LLM_GATEWAY = 12
+    OAUTH_APP = 13
+    CI_WORKFLOW = 14
+    EDGE_APPLIANCE = 15
+    # v0.4 Indian BFSI / Payment-Rail / Mobile Fraud
+    PAYMENT_RAIL = 16      # UPI / IMPS / NEFT / RTGS / AePS / CBS / Switch
+    BANK_ACCOUNT = 17      # Keyed-hashed account / VPA / wallet / merchant ID
+    WEBHOOK_ENDPOINT = 18  # Payment gateway webhook / callback handler
+    MOBILE_DEVICE = 19     # Android/iOS client device (APK / accessibility / SIM)
 
 
 class Verb(IntEnum):
@@ -41,10 +61,24 @@ class Verb(IntEnum):
     SPAWN = 13
     EXFIL = 14
     ACCESS_CRED = 15
+    # v0.3
+    DELEGATE_OAUTH = 16
+    ASSUME_ROLE = 17
+    PUBLISH_ARTIFACT = 18
+    BULK_QUERY = 19
+    TAG_REPOINT = 20
+    HEARTBEAT_LOSS = 21
+    # v0.4 Indian BFSI / Payment-Rail / Mobile Fraud
+    FUNDS_TRANSFER = 22
+    WEBHOOK_CALLBACK = 23
+    GRANT_ACCESSIBILITY = 24
+    SIM_OR_BIOMETRIC_AUTH = 25
+    RECON_MISMATCH = 26
+    PAM_BREAKGLASS = 27
 
 
 class TaintBit(IntEnum):
-    """Canonical 16-bit semantic causal taint lattice."""
+    """Canonical 32-bit semantic causal taint lattice."""
 
     EXT_NET = 0
     UNTRUSTED_CONTENT = 1
@@ -62,6 +96,49 @@ class TaintBit(IntEnum):
     EXFIL_CHANNEL = 13
     POLICY_MODIFIED = 14
     HONEYTOKEN = 15
+    # v0.3
+    MEM_POISON_RISK = 16
+    RULES_TAMPERED = 17
+    SCHEMA_DRIFT = 18
+    PEER_AGENT_HOP = 19
+    MUTABLE_REF_SHIFT = 20
+    DELEGATED_NHI_TOKEN = 21
+    SESSION_OR_KEY_FORGED = 22
+    BACKUP_OR_EDR_TAMPER = 23
+    # v0.4 Indian BFSI (context vs high-risk carefully separated!)
+    SIDELOADED_APK = 24          # context
+    DORMANCY_BROKEN = 25         # context
+    SUBTHRESHOLD_SPLIT = 26      # context
+    SIM_OR_BIOMETRIC_EVENT = 27  # context
+    ANDROID_A11Y_HOOK = 28       # HIGH_RISK
+    MAKER_CHECKER_MISSING = 29   # HIGH_RISK
+    CERT_OR_TEST_ENV_LEAK = 30   # HIGH_RISK
+    UNSIGNED_WEBHOOK = 31        # HIGH_RISK
+
+
+HIGH_RISK_TAINT_BITS = frozenset(
+    {
+        int(TaintBit.CRED_STORE),
+        int(TaintBit.MEM_OR_LSASS),
+        int(TaintBit.PERSISTENCE),
+        int(TaintBit.KERNEL_MEM),
+        int(TaintBit.AUDIT_LOG),
+        int(TaintBit.HONEYTOKEN),
+        int(TaintBit.POLICY_MODIFIED),
+        int(TaintBit.MEM_POISON_RISK),
+        int(TaintBit.RULES_TAMPERED),
+        int(TaintBit.SCHEMA_DRIFT),
+        int(TaintBit.MUTABLE_REF_SHIFT),
+        int(TaintBit.DELEGATED_NHI_TOKEN),
+        int(TaintBit.SESSION_OR_KEY_FORGED),
+        int(TaintBit.BACKUP_OR_EDR_TAMPER),
+        # v0.4 high-risk BFSI bits (keeps retail UPI benign traffic unpinned!)
+        int(TaintBit.ANDROID_A11Y_HOOK),
+        int(TaintBit.MAKER_CHECKER_MISSING),
+        int(TaintBit.CERT_OR_TEST_ENV_LEAK),
+        int(TaintBit.UNSIGNED_WEBHOOK),
+    }
+)
 
 
 class Decision(IntEnum):
@@ -70,9 +147,15 @@ class Decision(IntEnum):
     CONTAIN_RECOMMEND = 2
 
 
-class SeverityTier(IntEnum):
-    """Five-level dynamic incident severity driving elastic compute/memory/response."""
+class AutonomyMode(IntEnum):
+    """RBI RAAI 2026 governance tiers."""
 
+    HOTL = 0  # Human-on-the-loop (S0-S1 monitoring)
+    HITL = 1  # Human-in-the-loop BEFORE customer account freeze/block (S2-S3)
+    HIC = 2   # Human-in-command kill-switch oversight (S4)
+
+
+class SeverityTier(IntEnum):
     S0_AMBIENT = 0
     S1_WATCH = 1
     S2_ELEVATED = 2
@@ -89,8 +172,6 @@ class ComputeDepth(IntEnum):
 
 
 class SensingDemand(IntEnum):
-    """Active feedback signal requesting dynamic sensor capture granularity."""
-
     COARSE = 0
     STANDARD = 1
     DETAILED = 2
@@ -99,8 +180,6 @@ class SensingDemand(IntEnum):
 
 
 class Domain(IntEnum):
-    """Unified multi-domain defense surfaces lifted into one capability manifold."""
-
     OS_ENDPOINT = 0
     ENCRYPTED_NETWORK = 1
     IDENTITY_IAM = 2
@@ -110,25 +189,25 @@ class Domain(IntEnum):
     SUPPLY_CHAIN_CICD = 6
     INSIDER_LOTL = 7
     SOCIAL_FINANCIAL = 8
+    PAYMENT_RAIL_BFSI = 9  # v0.4: UPI / IMPS / NEFT / RTGS / AePS / CBS / Switches
 
 
 @dataclass(frozen=True)
 class EntityRef:
-    """Hashed, privacy-preserving entity reference with structural role and criticality."""
-
-    key_hash: int  # 64-bit stable hash of canonical entity ID
+    key_hash: int
     entity_type: EntityType
-    role_id: int = 0  # Archetype prior ID (e.g., web_server, shell, cron, mcp_client)
-    criticality: float = 1.0  # [0.25, 1.50] e.g., sandbox=0.35, IdP/DB/AI-orch=1.40
+    role_id: int = 0
+    criticality: float = 1.0
+    schema_hash: int = 0
 
 
 @dataclass(frozen=True)
 class CapabilityCoords:
-    """Invariant security-boundary coordinates (16 floats, syntax/hash invariant)."""
+    """Invariant security-boundary coordinates (32 floats)."""
 
-    priv_src: float = 0.0  # [0, 1] 0=untrusted/guest, 1=root/SYSTEM/kernel
+    priv_src: float = 0.0
     priv_dst: float = 0.0
-    trust_src: float = 0.0  # [0, 1] 0=external internet, 1=core internal vault
+    trust_src: float = 0.0
     trust_dst: float = 0.0
     is_egress: float = 0.0
     is_ingress: float = 0.0
@@ -142,6 +221,24 @@ class CapabilityCoords:
     is_new_destination: float = 0.0
     is_elevated_exec: float = 0.0
     is_encoded_or_packed: float = 0.0
+    # v0.3
+    is_config_or_rules_surface: float = 0.0
+    is_memory_store_rw: float = 0.0
+    is_schema_hash_changed: float = 0.0
+    is_oauth_or_nhi_flow: float = 0.0
+    is_cross_account_boundary: float = 0.0
+    is_bulk_fanout_or_sweep: float = 0.0
+    is_backup_or_hypervisor: float = 0.0
+    is_log_sink_or_stdout: float = 0.0
+    # v0.4 Indian BFSI / Payment-Rail / Mobile Fraud
+    is_sideloaded_or_unverified_apk: float = 0.0
+    is_accessibility_or_notif_hook: float = 0.0
+    is_dormant_reactivation: float = 0.0
+    is_split_under_threshold: float = 0.0
+    is_maker_checker_bypassed: float = 0.0
+    is_test_env_to_prod_rail: float = 0.0
+    is_webhook_sig_unverified: float = 0.0
+    is_idempotency_missing_or_dup: float = 0.0
 
     def as_tuple(self) -> Tuple[float, ...]:
         return (
@@ -161,6 +258,22 @@ class CapabilityCoords:
             self.is_new_destination,
             self.is_elevated_exec,
             self.is_encoded_or_packed,
+            self.is_config_or_rules_surface,
+            self.is_memory_store_rw,
+            self.is_schema_hash_changed,
+            self.is_oauth_or_nhi_flow,
+            self.is_cross_account_boundary,
+            self.is_bulk_fanout_or_sweep,
+            self.is_backup_or_hypervisor,
+            self.is_log_sink_or_stdout,
+            self.is_sideloaded_or_unverified_apk,
+            self.is_accessibility_or_notif_hook,
+            self.is_dormant_reactivation,
+            self.is_split_under_threshold,
+            self.is_maker_checker_bypassed,
+            self.is_test_env_to_prod_rail,
+            self.is_webhook_sig_unverified,
+            self.is_idempotency_missing_or_dup,
         )
 
     @property
@@ -174,17 +287,16 @@ class CapabilityCoords:
 
 @dataclass(frozen=True)
 class CanonicalEvent:
-    """Single streaming OCSF-aligned event consumed by Aegis-CTM."""
-
     src: EntityRef
     dst: EntityRef
     verb: Verb
     cap: CapabilityCoords
-    shape: Tuple[float, ...] = field(default_factory=tuple)  # Fixed-budget non-LLM bytes/entropy features
-    timestamp: float = 0.0  # Sensor-reported event time (seconds)
-    ingest_time: Optional[float] = None  # Receiver monotonic clock for dual-clock tamper detection
+    shape: Tuple[float, ...] = field(default_factory=tuple)
+    timestamp: float = 0.0
+    ingest_time: Optional[float] = None
     domain: Domain = Domain.OS_ENDPOINT
-    observability_confidence: float = 1.0  # [0, 1] 1=full telemetry, <1=missing/blind-spot gap
+    observability_confidence: float = 1.0
+    ntp_offset_ms: Optional[float] = None  # NIC/NPL NTP health (CERT-In)
     event_id: int = 0
 
     @property

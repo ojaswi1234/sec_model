@@ -105,6 +105,36 @@ def _extra_domain_campaigns(seed: int = 2027) -> List[LabeledEvent]:
         CapabilityCoords(priv_src=0.5, priv_dst=0.95, touches_persistence=1.0),
         "iam/policy/attach AdministratorAccess", "multi_agent_collusion", crit_dst=1.45)
 
+    # 6. Indian BFSI — MahaPay Maker-Checker Bypass
+    add(76001, 76002, EntityType.BANK_ACCOUNT, EntityType.PAYMENT_RAIL, Verb.FUNDS_TRANSFER, Domain.PAYMENT_RAIL_BFSI,
+        CapabilityCoords(priv_src=0.6, priv_dst=0.95, is_maker_checker_bypassed=1.0, is_bulk_fanout_or_sweep=1.0),
+        "mahapay bulk IMPS batch 1113 txns", "india_mahapay_bypass", crit_dst=1.5)
+
+    # 7. Indian BFSI — UCO IMPS Recon Mismatch
+    add(76101, 76102, EntityType.PAYMENT_RAIL, EntityType.PAYMENT_RAIL, Verb.RECON_MISMATCH, Domain.PAYMENT_RAIL_BFSI,
+        CapabilityCoords(priv_src=0.8, priv_dst=0.95, is_cross_account_boundary=1.0),
+        "imps_switch credit != cbs_ledger debit", "india_uco_imps_recon", crit_dst=1.5)
+
+    # 8. Indian BFSI — Pay Fin Test-Env Payout API
+    add(76201, 76202, EntityType.OAUTH_APP, EntityType.PAYMENT_RAIL, Verb.FUNDS_TRANSFER, Domain.PAYMENT_RAIL_BFSI,
+        CapabilityCoords(trust_src=0.3, trust_dst=0.95, is_test_env_to_prod_rail=1.0, is_new_destination=1.0),
+        "POST /payout/prod mtls_staging_cert", "india_payfin_test_env", crit_dst=1.45)
+
+    # 9. Indian BFSI — Forged Unsigned Webhook (CVE-2026-11575 PhonePe pattern)
+    add(76301, 76302, EntityType.SOCKET, EntityType.WEBHOOK_ENDPOINT, Verb.WEBHOOK_CALLBACK, Domain.PAYMENT_RAIL_BFSI,
+        CapabilityCoords(trust_src=0.1, trust_dst=0.9, is_ingress=1.0, is_webhook_sig_unverified=1.0, is_idempotency_missing_or_dup=1.0),
+        "POST /wc/phonepe X-VERIFY='' order_dup=1", "india_unsigned_webhook", crit_dst=1.4)
+
+    # 10. Indian BFSI — Android RTO/KYC APK Accessibility Takeover (CyberDakait / Party MaaS)
+    add(76401, 76402, EntityType.FILE, EntityType.MOBILE_DEVICE, Verb.GRANT_ACCESSIBILITY, Domain.OT_ICS_IOT_MOBILE,
+        CapabilityCoords(trust_src=0.1, trust_dst=0.85, is_sideloaded_or_unverified_apk=1.0, is_accessibility_or_notif_hook=1.0),
+        "rto_echallan_v4.apk BIND_ACCESSIBILITY_SERVICE", "india_rto_apk_takeover", crit_dst=1.35)
+
+    # 11. Indian BFSI — Dormant Account Sub-Threshold Mule Split (MuleHunter / I4C)
+    add(76501, 76502, EntityType.BANK_ACCOUNT, EntityType.BANK_ACCOUNT, Verb.FUNDS_TRANSFER, Domain.PAYMENT_RAIL_BFSI,
+        CapabilityCoords(is_dormant_reactivation=1.0, is_split_under_threshold=1.0, is_new_destination=1.0),
+        "UPI split 49000 INR x3 under 1L cap", "india_mule_split", crit_dst=1.25)
+
     return items
 
 
