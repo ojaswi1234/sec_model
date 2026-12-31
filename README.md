@@ -71,6 +71,8 @@ Configured in [configs/aegis_tiers.json](configs/aegis_tiers.json):
 | [aegis_ctm/purple.py](aegis_ctm/purple.py) | Purple-team evaluation metrics (Recall@FPR, PR-AUC, MCC, MTTD, QoA) & blind-spot auditor |
 | [aegis_ctm/converters.py](aegis_ctm/converters.py) | Real telemetry converters (OCSF JSONL, OTRF/Mordor Sysmon, BETH CSV, NetFlow CSV) + bounded shape extractor |
 | [aegis_ctm/torch_model.py](aegis_ctm/torch_model.py) | GPU-ready PyTorch Aegis-CTM (JEPA + SIGReg / VICReg / AE + anticipatory rollout) |
+| [scripts/setup_cloud_env.py](scripts/setup_cloud_env.py) | Auto-detects Kaggle/Colab, profiles GPU/VRAM/bf16, discovers & converts attached datasets |
+| [scripts/setup_colab_kaggle.sh](scripts/setup_colab_kaggle.sh) | One-command bootstrap shell script for fresh Colab/Kaggle notebooks |
 | [scripts/download_datasets.py](scripts/download_datasets.py) | Public dataset downloader & Kaggle/academic catalog (OTRF, BETH, NF-UNSW-NB15, LANL, DARPA TC) |
 | [scripts/build_sample_datasets.py](scripts/build_sample_datasets.py) | Builds rich 9-domain JSONL sample splits + adversarial stress suite + `DATA_CARD.md` |
 | [scripts/train_aegis_ctm.py](scripts/train_aegis_ctm.py) | Detailed GPU training script (AMP, cosine LR, early stopping, plots, per-campaign report, resume) |
@@ -92,3 +94,12 @@ uv sync --extra dev
 uv run python scripts/verify_phase1_math.py
 uv run pytest
 ```
+
+## One-Command Kaggle / Google Colab Setup
+
+```bash
+!git clone https://github.com/ojaswi1234/sec_model.git && cd sec_model
+!FETCH_OTRF=1 bash scripts/setup_colab_kaggle.sh
+```
+
+Or open [notebooks/aegis_ctm_kaggle_colab.ipynb](notebooks/aegis_ctm_kaggle_colab.ipynb) directly — it auto-detects GPU/VRAM, converts attached `/kaggle/input` or mounted Drive datasets (BETH, NF-UNSW-NB15, OTRF) to OCSF JSONL, saves `artifacts/env_profile.json`, and prints/runs the auto-tuned training command.
