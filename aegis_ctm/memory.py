@@ -114,10 +114,12 @@ def birth_taint(event: CanonicalEvent, taint_bits: int = D_TAINT) -> List[float]
     return t
 
 
+# Directional push taint (src -> dst): READ / ACCESS_CRED / BULK_QUERY pull data
+# FROM dst INTO src (handled by _SRC_ACQUIRE_BITS) and MUST NOT infect shared
+# benign files (prevents provenance taint explosion / ORTHRUS dependency blowup!).
 _PROPAGATING_VERBS = frozenset(
     {
         Verb.EXEC,
-        Verb.READ,
         Verb.WRITE,
         Verb.CONNECT,
         Verb.AUTH,
@@ -127,11 +129,9 @@ _PROPAGATING_VERBS = frozenset(
         Verb.MODIFY_POLICY,
         Verb.SPAWN,
         Verb.EXFIL,
-        Verb.ACCESS_CRED,
         Verb.DELEGATE_OAUTH,
         Verb.ASSUME_ROLE,
         Verb.PUBLISH_ARTIFACT,
-        Verb.BULK_QUERY,
         Verb.TAG_REPOINT,
         Verb.FUNDS_TRANSFER,
         Verb.WEBHOOK_CALLBACK,

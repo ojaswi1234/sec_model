@@ -42,7 +42,7 @@ sys.path.insert(0, str(ROOT))
 
 from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.converters import load_jsonl
-from aegis_ctm.memory import birth_taint
+from aegis_ctm.memory import _PROPAGATING_VERBS, birth_taint
 from aegis_ctm.schema import D_CAP, D_SHAPE, D_TAINT, HIGH_RISK_TAINT_BITS, N_DOMAINS, N_ENTITY_TYPES, N_VERBS
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
 
@@ -182,7 +182,11 @@ def events_to_windows(
             bt = birth_taint(e, D_TAINT)
             st_old = ent_taint.get(e.src.key_hash, [0.0] * D_TAINT)
             dt_old = ent_taint.get(e.dst.key_hash, [0.0] * D_TAINT)
-            cum = [max(dt_old[i] * 0.995, st_old[i] * 0.995, bt[i]) for i in range(D_TAINT)]
+            pushes = e.verb in _PROPAGATING_VERBS
+            cum = [
+                max(dt_old[i] * 0.995, st_old[i] * 0.995 if pushes else 0.0, bt[i])
+                for i in range(D_TAINT)
+            ]
             ent_taint[e.dst.key_hash] = cum
             ent_taint[e.src.key_hash] = [
                 max(st_old[i] * 0.995, bt[i] if i in HIGH_RISK_TAINT_BITS else 0.0)
@@ -533,6 +537,11 @@ def main() -> None:
                 camp_stats[c]["detected"] += 1
                 dom_stats[d]["detected"] += 1
 
+    # Energy distribution diagnostic (spots calibration shift vs attack separation instantly)
+    pos_e = [s for s, y in zip(test_scores, test_labels) if y == 1]
+    neg_e = [s for s, y in zip(test_scores, test_labels) if y == 0]
+    ev_per_batch = args.batch_size * args.seq_len
+
     report = {
         "args": vars(args),
         "params": param_count,
@@ -543,6 +552,11 @@ def main() -> None:
         "mcc_at_gate": round(_mcc(tp, fp, tn, fn), 4),
         "gate_fpr": round(fp / max(1, fp + tn), 5),
         "gate_recall": round(tp / max(1, tp + fn), 4),
+        "calib_p50": round(_percentile(cal_scores, 0.50), 5),
+        "calib_p99": round(_percentile(cal_scores, 0.99), 5),
+        "test_benign_p50": round(_percentile(neg_e, 0.50), 5),
+        "test_benign_p99": round(_percentile(neg_e, 0.99), 5),
+        "test_attack_p50": round(_percentile(pos_e, 0.50), 5),
         "recall_fpr_1e-2": round(_recall_at_fpr(test_scores, test_labels, 1e-2), 4),
         "recall_fpr_1e-3": round(_recall_at_fpr(test_scores, test_labels, 1e-3), 4),
         "recall_fpr_1e-4": round(_recall_at_fpr(test_scores, test_labels, 1e-4), 4),
@@ -550,6 +564,7 @@ def main() -> None:
         "latency_batch_p50_ms": round(_percentile(latencies_ms, 0.50), 3),
         "latency_batch_p95_ms": round(_percentile(latencies_ms, 0.95), 3),
         "latency_batch_p99_ms": round(_percentile(latencies_ms, 0.99), 3),
+        "latency_per_event_p50_us": round((_percentile(latencies_ms, 0.50) * 1000.0) / max(1, ev_per_batch), 2),
         "per_campaign": {k: dict(v) for k, v in sorted(camp_stats.items())},
         "per_domain_attacks": {k: dict(v) for k, v in sorted(dom_stats.items())},
     }
@@ -561,7 +576,8 @@ def main() -> None:
         f"- **PR-AUC:** `{report['pr_auc']}` | **ROC-AUC:** `{report['roc_auc']}` | **MCC:** `{report['mcc_at_gate']}`",
         f"- **Recall@FPR:** `1e-2={report['recall_fpr_1e-2']}` | `1e-3={report['recall_fpr_1e-3']}` | `1e-4={report['recall_fpr_1e-4']}` | `1e-5={report['recall_fpr_1e-5']}`",
         f"- **Trimmed Gate:** FPR=`{report['gate_fpr']}` | Recall=`{report['gate_recall']}`",
-        f"- **Batch Latency:** p50=`{report['latency_batch_p50_ms']}ms` | p95=`{report['latency_batch_p95_ms']}ms` | p99=`{report['latency_batch_p99_ms']}ms`\n",
+        f"- **Energy Dist:** cal_p50=`{report['calib_p50']}` cal_p99=`{report['calib_p99']}` | test_ben_p50=`{report['test_benign_p50']}` test_ben_p99=`{report['test_benign_p99']}` | test_atk_p50=`{report['test_attack_p50']}`",
+        f"- **Latency:** batch p50=`{report['latency_batch_p50_ms']}ms` | **per-event p50=`{report['latency_per_event_p50_us']}us`**\n",
         "## Per-Campaign Detection",
         "| Campaign | Detected | Total | Rate |",
         "| :--- | :---: | :---: | :---: |",

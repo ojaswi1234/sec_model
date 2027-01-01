@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from aegis_ctm.conformal import TrimmedConformalGate
 from aegis_ctm.engine import AegisEngine
-from aegis_ctm.memory import birth_taint
+from aegis_ctm.memory import _PROPAGATING_VERBS, birth_taint
 from aegis_ctm.purple import evaluate_stream
 from aegis_ctm.schema import D_SHAPE, D_TAINT, HIGH_RISK_TAINT_BITS
 from aegis_ctm.synthetic import LabeledEvent, generate_splits
@@ -51,7 +51,12 @@ def _events_to_windows(
         bt = birth_taint(e, D_TAINT)
         st_old = ent_taint.get(e.src.key_hash, [0.0] * D_TAINT)
         dt_old = ent_taint.get(e.dst.key_hash, [0.0] * D_TAINT)
-        cum = [max(dt_old[i] * 0.995, st_old[i] * 0.995, bt[i]) for i in range(D_TAINT)]
+        pushes = e.verb in _PROPAGATING_VERBS
+        # Directional taint: READ pulls into src only; never infects shared benign dst files!
+        cum = [
+            max(dt_old[i] * 0.995, st_old[i] * 0.995 if pushes else 0.0, bt[i])
+            for i in range(D_TAINT)
+        ]
         ent_taint[e.dst.key_hash] = cum
         ent_taint[e.src.key_hash] = [
             max(st_old[i] * 0.995, bt[i] if i in HIGH_RISK_TAINT_BITS else 0.0)

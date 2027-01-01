@@ -40,3 +40,22 @@ def test_torch_model_contains_v041_anti_collapse_and_cosine_fixes() -> None:
     assert "1.0 - (y_hat * y_seq).sum(dim=-1)" in src  # cosine surprise
     assert "ema_momentum: float = 0.96" in src
     assert "sigreg_weight: float = 5.0" in src
+
+
+def test_read_chaff_does_not_taint_shared_benign_file() -> None:
+    """Compromised proc reading a shared file MUST NOT poison that file with CRED_STORE taint."""
+    from aegis_ctm.memory import BoundedEntityMemory
+    from aegis_ctm.schema import CanonicalEvent, CapabilityCoords, EntityRef, EntityType, TaintBit, Verb
+
+    mem = BoundedEntityMemory()
+    proc_evil = EntityRef(9001, EntityType.PROCESS)
+    lsass = EntityRef(9002, EntityType.CREDENTIAL)
+    shared_file = EntityRef(2005, EntityType.FILE)
+
+    # proc_evil reads lsass -> proc_evil acquires CRED_STORE taint
+    mem.update(CanonicalEvent(proc_evil, lsass, Verb.ACCESS_CRED, CapabilityCoords(touches_cred=1.0), timestamp=1.0))
+    assert mem.get(9001).taint[int(TaintBit.CRED_STORE)] >= 0.99
+
+    # proc_evil reads shared_file as mimicry chaff -> shared_file MUST remain clean!
+    mem.update(CanonicalEvent(proc_evil, shared_file, Verb.READ, CapabilityCoords(trust_src=0.8, trust_dst=0.8), timestamp=2.0))
+    assert mem.get(2005).taint[int(TaintBit.CRED_STORE)] == 0.0
