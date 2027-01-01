@@ -19,11 +19,15 @@ python3 scripts/setup_cloud_env.py "${ARGS[@]}"
 
 echo "=== [2/3] Running Phase 3 benchmarks ==="
 python3 scripts/train_phase3_real.py --dataset hard_synth --tier base --epochs "$EPOCHS" --amp fp16
-if [[ -f data/processed/netflow/train.jsonl ]]; then
+if [[ -f data/processed/netflow/train.jsonl ]] && [[ $(wc -l < data/processed/netflow/train.jsonl) -ge 500 ]]; then
   python3 scripts/train_phase3_real.py --dataset netflow --tier base --epochs "$EPOCHS" --amp fp16
+else
+  echo "[SKIP] data/processed/netflow missing or <500 train rows (attach/fetch real NF-UNSW-NB15-v2)."
 fi
-if [[ -f data/processed/beth/train.jsonl ]]; then
+if [[ -f data/processed/beth/train.jsonl ]] && [[ $(wc -l < data/processed/beth/train.jsonl) -ge 500 ]]; then
   python3 scripts/train_phase3_real.py --dataset beth --tier base --epochs "$EPOCHS" --amp fp16
+else
+  echo "[SKIP] data/processed/beth missing or <500 train rows (attach/fetch real BETH)."
 fi
 if [[ -f data/samples/public_real/otrf_lsass_ocsf.jsonl ]]; then
   python3 scripts/train_phase3_real.py --dataset otrf --tier micro --epochs "$EPOCHS" --amp fp16

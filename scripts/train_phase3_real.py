@@ -665,15 +665,23 @@ def main() -> None:
             results.append(ri); curves["Aegis_CTM_Isolated"] = (iso_te, iso_y); drifts["Aegis_CTM_Isolated"] = ri["drift_q1_q4"]
             print(ri, flush=True)
 
-            # Hybrid fusion: neural entity-isolated energy + symbolic INV-001..020 safety floor
+            # Hybrid fusion: calibrated neural isolated energy + gentle symbolic bonus
+            # (matches calibration & test transforms so benign admin rules never blow up R@1e-3!)
+            sub_cal = calib[: len(iso_cal)]
             sub_test = test[: len(iso_te)]
+            tp_cal, tc_cal, _ = _compute_directional_taints(sub_cal)
             tp_iso, tc_iso, _ = _compute_directional_taints(sub_test)
-            hyb_s = []
-            for i, it in enumerate(sub_test):
-                hits = evaluate_invariants(it.event, tuple(tp_iso[i]), tuple(tc_iso[i]))
-                inv_boost = max((h.severity for h in hits), default=0) * 0.5
-                hyb_s.append(iso_te[i] + inv_boost)
-            rh, thr_h = _evaluate_scores("Aegis_CTM_Hybrid", iso_cal, hyb_s, iso_y, params=params, train_sec=tr_sec, latency_us=iso_lat, eps=args.eps, n_boot=args.n_boot)
+
+            def _inv_bonus(ev_item: LabeledEvent, t_p, t_c) -> float:
+                hits = evaluate_invariants(ev_item.event, tuple(t_p), tuple(t_c))
+                if not hits:
+                    return 0.0
+                max_s = max(h.severity for h in hits)
+                return 0.35 if max_s >= 4 else 0.08 * max_s
+
+            hyb_cal = [iso_cal[i] + _inv_bonus(sub_cal[i], tp_cal[i], tc_cal[i]) for i in range(len(sub_cal))]
+            hyb_s = [iso_te[i] + _inv_bonus(sub_test[i], tp_iso[i], tc_iso[i]) for i in range(len(sub_test))]
+            rh, thr_h = _evaluate_scores("Aegis_CTM_Hybrid", hyb_cal, hyb_s, iso_y, params=params, train_sec=tr_sec, latency_us=iso_lat, eps=args.eps, n_boot=args.n_boot)
             results.append(rh); curves["Aegis_CTM_Hybrid"] = (hyb_s, iso_y); drifts["Aegis_CTM_Hybrid"] = rh["drift_q1_q4"]
             print(rh, flush=True)
 

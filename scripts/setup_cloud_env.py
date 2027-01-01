@@ -84,7 +84,9 @@ def probe_hardware() -> Dict[str, object]:
             info["cuda_available"] = True
             info["gpu_name"] = props.name
             info["gpu_vram_gb"] = round(props.total_memory / (1024.0 ** 3), 2)
-            info["bf16_supported"] = bool(torch.cuda.is_bf16_supported())
+            # Only use bf16 on Ampere+ (SM >= 8.0); Turing T4 emulates bf16 poorly in PyTorch!
+            major, _ = torch.cuda.get_device_capability(0)
+            info["bf16_supported"] = bool(major >= 8 and torch.cuda.is_bf16_supported())
     except ImportError:
         info["torch_version"] = None
     return info
@@ -147,6 +149,7 @@ def discover_and_integrate_datasets(
     fetch_small_otrf: bool = False,
     fetch_kaggle: bool = False,
     extra_roots: Optional[List[str]] = None,
+    out_processed_dir: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Scan Kaggle/Colab/local paths and convert discovered datasets to OCSF JSONL."""
     search_roots: List[Path] = [ROOT / "data" / "raw"]
@@ -158,7 +161,7 @@ def discover_and_integrate_datasets(
     for p in extra_roots or []:
         search_roots.append(Path(p))
 
-    out_proc = ROOT / "data" / "processed"
+    out_proc = out_processed_dir if out_processed_dir is not None else (ROOT / "data" / "processed")
     out_proc.mkdir(parents=True, exist_ok=True)
     integrated: Dict[str, Dict[str, object]] = {}
 

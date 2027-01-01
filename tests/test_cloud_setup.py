@@ -51,6 +51,7 @@ def test_dataset_discovery_finds_netflow_and_builds_cmd(tmp_path: Path) -> None:
         runtime="local",
         extra_roots=[str(tmp_path)],
         max_events_per_source=100,
+        out_processed_dir=tmp_path / "processed",
     )
     assert "sample_jsonl" in ds["integrated"]
     assert "netflow" in ds["integrated"]
