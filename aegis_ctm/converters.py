@@ -348,40 +348,56 @@ def convert_beth_csv(csv_path: Path, max_events: int = 100000) -> List[LabeledEv
             ename = str(row.get("eventName") or "read").lower()
             args_str = str(row.get("args") or "")
             args_low = args_str.lower()
+            proc_name = str(row.get("processName") or "")
+            args_num = float(row.get("argsNum") or 0.0)
+            ret_val = float(row.get("returnValue") or 0.0)
+            mnt_ns = str(row.get("mountNamespace") or "")
             sus = int(row.get("sus") or 0)
             evil = int(row.get("evil") or 0)
 
             if "exec" in ename:
                 verb, dst_t = Verb.EXEC, EntityType.PROCESS
-            elif "connect" in ename or "socket" in ename:
+            elif "connect" in ename or "socket" in ename or "accept" in ename:
                 verb, dst_t = Verb.CONNECT, EntityType.SOCKET
             elif "unlink" in ename or "rmdir" in ename:
                 verb, dst_t = Verb.DELETE, EntityType.FILE
-            elif "setuid" in ename or "capset" in ename or "bpf" in ename or "init_module" in ename:
+            elif "setuid" in ename or "capset" in ename or "bpf" in ename or "init_module" in ename or "clone" in ename or "unshare" in ename:
                 verb, dst_t = Verb.ELEVATE, EntityType.PROCESS
-            elif "open" in ename or "read" in ename:
+            elif "open" in ename or "read" in ename or "stat" in ename:
                 verb, dst_t = Verb.READ, EntityType.FILE
             else:
                 verb, dst_t = Verb.WRITE, EntityType.FILE
 
             is_root = uid == 0
+            # Container/mount-namespace escape indicator (default host ns = 4026531840)
+            is_non_default_ns = bool(mnt_ns) and mnt_ns != "4026531840"
+            ret_err = 1.0 if ret_val < 0 else 0.0
+            is_cred = any(k in args_low for k in ("shadow", "passwd", "ssh", "kubeconfig", "aws/credentials", "sudoers", "token"))
+            is_mem = any(k in ename for k in ("ptrace", "mmap", "bpf", "init_module", "mprotect", "memfd"))
+            is_audit = any(k in args_low for k in ("audit", "/var/log", "wtmp", "btmp", "utmp"))
+            is_persist = any(k in args_low for k in ("cron", "systemd", ".bashrc", ".profile", "authorized_keys", "ld.so.preload"))
             cap = CapabilityCoords(
                 priv_src=1.0 if is_root else 0.3,
                 priv_dst=1.0 if ("setuid" in ename or "capset" in ename or is_root) else 0.4,
-                trust_src=0.7,
-                trust_dst=0.8,
-                touches_cred=1.0 if any(k in args_low for k in ("shadow", "passwd", "ssh", "kubeconfig", "aws/credentials")) else 0.0,
-                touches_kernel_or_mem=1.0 if any(k in ename for k in ("ptrace", "mmap", "bpf", "init_module")) else 0.0,
-                touches_audit=1.0 if "audit" in args_low or "/var/log" in args_low else 0.0,
+                trust_src=0.5 if is_non_default_ns else 0.7,
+                trust_dst=0.85 if (is_cred or is_audit or is_mem) else 0.7,
+                touches_cred=1.0 if is_cred else 0.0,
+                touches_persistence=1.0 if is_persist else 0.0,
+                touches_kernel_or_mem=1.0 if is_mem else 0.0,
+                touches_audit=1.0 if is_audit else 0.0,
                 is_elevated_exec=1.0 if verb == Verb.ELEVATE else 0.0,
+                is_lateral=1.0 if (is_non_default_ns and ("unshare" in ename or "setns" in ename or "mount" in ename)) else 0.0,
             )
-            # Canonical host|pid key (no salting!) keeps parent -> child lineage connected!
+            base_shape = extract_shape_features(f"{proc_name} {args_str}")
+            # Overwrite final 4 shape slots with BETH-specific syscall structure (return err, argsNum, ns, root)
+            shape = (*base_shape[:16], ret_err, min(1.0, args_num / 8.0), 1.0 if is_non_default_ns else 0.0, 1.0 if is_root else 0.0)
+            # Canonical host|pid key keeps parent -> child lineage connected!
             ev = CanonicalEvent(
-                src=EntityRef(stable_hash64(f"{host}|{ppid}"), EntityType.PROCESS, role_id=uid % 8),
-                dst=EntityRef(stable_hash64(f"{host}|{pid}"), dst_t, role_id=uid % 8),
+                src=EntityRef(stable_hash64(f"{host}|{ppid}"), EntityType.PROCESS, role_id=uid % 8, criticality=1.2 if is_root else 0.9),
+                dst=EntityRef(stable_hash64(f"{host}|{pid}"), dst_t, role_id=uid % 8, criticality=1.3 if (is_cred or is_audit or is_mem) else 0.9),
                 verb=verb,
                 cap=cap,
-                shape=extract_shape_features(args_str),
+                shape=shape,
                 timestamp=ts,
                 ingest_time=ts + 0.01,
                 domain=Domain.OS_ENDPOINT,
@@ -405,19 +421,39 @@ def convert_netflow_csv(csv_path: Path, max_events: int = 100000) -> List[Labele
                 break
             src_ip = str(row.get("IPV4_SRC_ADDR") or row.get("Src IP") or "0.0.0.0")
             dst_ip = str(row.get("IPV4_DST_ADDR") or row.get("Dst IP") or "0.0.0.0")
+            sport = int(float(row.get("L4_SRC_PORT") or row.get("Src Port") or 0))
             dport = int(float(row.get("L4_DST_PORT") or row.get("Dst Port") or 0))
+            proto = int(float(row.get("PROTOCOL") or 6))
+            tcp_flags = int(float(row.get("TCP_FLAGS") or 0))
             in_b = float(row.get("IN_BYTES") or 0.0)
             out_b = float(row.get("OUT_BYTES") or 0.0)
+            in_p = float(row.get("IN_PKTS") or 0.0)
+            out_p = float(row.get("OUT_PKTS") or 0.0)
             dur = float(row.get("FLOW_DURATION_MILLISECONDS") or 1.0) / 1000.0
             label = int(float(row.get("Label") or 0))
             attack = str(row.get("Attack") or ("benign" if label == 0 else "netflow_attack"))
             running_ts += max(0.001, min(1.0, dur))  # Monotonic timestamp!
 
-            is_priv_port = dport in (22, 445, 3389, 88, 389, 636)
+            is_priv_port = dport in (22, 23, 445, 3389, 88, 389, 636, 135, 139, 5985, 5986)
+            is_web_port = dport in (80, 443, 8080, 8443)
             is_dns = dport == 53
+            is_icmp = proto == 1
             src_priv = _is_private_ip(src_ip)
             dst_priv = _is_private_ip(dst_ip)
-            ratio = out_b / max(1.0, in_b + out_b)
+            total_b = max(1.0, in_b + out_b)
+            total_p = max(1.0, in_p + out_p)
+            byte_ratio = out_b / total_b
+            pkt_ratio = out_p / total_p
+            bpp_in = min(1.0, math.log1p(in_b / max(1.0, in_p)) / 8.0)
+            bpp_out = min(1.0, math.log1p(out_b / max(1.0, out_p)) / 8.0)
+            rate_bps = min(1.0, math.log1p(total_b / max(1e-3, dur)) / 22.0)
+            rate_pps = min(1.0, math.log1p(total_p / max(1e-3, dur)) / 14.0)
+            # TCP flag bits: FIN=1, SYN=2, RST=4, PSH=8, ACK=16, URG=32
+            syn_only = 1.0 if (tcp_flags & 2 and not (tcp_flags & 16)) else 0.0
+            has_rst = 1.0 if (tcp_flags & 4) else 0.0
+            has_fin = 1.0 if (tcp_flags & 1) else 0.0
+            has_psh = 1.0 if (tcp_flags & 8) else 0.0
+
             cap = CapabilityCoords(
                 priv_src=0.4,
                 priv_dst=0.8 if is_priv_port else 0.4,
@@ -426,16 +462,30 @@ def convert_netflow_csv(csv_path: Path, max_events: int = 100000) -> List[Labele
                 is_egress=1.0 if (src_priv and not dst_priv) else 0.0,
                 is_ingress=1.0 if (not src_priv and dst_priv) else 0.0,
                 is_lateral=1.0 if (src_priv and dst_priv and is_priv_port) else 0.0,
-                is_bulk_fanout_or_sweep=1.0 if (out_b > 500_000 and ratio > 0.85) else 0.0,
+                is_bulk_fanout_or_sweep=1.0 if (out_b > 500_000 and byte_ratio > 0.85) or syn_only > 0.5 else 0.0,
+                is_encoded_or_packed=1.0 if (is_web_port and bpp_out > 0.75) else 0.0,
             )
             shape = (
                 min(1.0, math.log1p(in_b) / 16.0),
                 min(1.0, math.log1p(out_b) / 16.0),
+                min(1.0, math.log1p(in_p) / 12.0),
+                min(1.0, math.log1p(out_p) / 12.0),
                 min(1.0, math.log1p(max(0.0, dur)) / 10.0),
-                ratio,
+                byte_ratio,
+                pkt_ratio,
+                bpp_in,
+                bpp_out,
+                rate_bps,
+                rate_pps,
+                min(1.0, sport / 65535.0),
                 min(1.0, dport / 65535.0),
+                min(1.0, proto / 255.0),
                 1.0 if is_dns else 0.0,
-                *[0.0] * (D_SHAPE - 6),
+                1.0 if is_icmp else 0.0,
+                syn_only,
+                has_rst,
+                has_fin,
+                has_psh,
             )
             ev = CanonicalEvent(
                 src=EntityRef(stable_hash64(src_ip), EntityType.HOST),
@@ -642,3 +692,94 @@ def convert_android_apk_event(rec: Dict[str, object], event_id: int = 0) -> Labe
         timestamp=ts, ingest_time=ts + 0.02, domain=Domain.OT_ICS_IOT_MOBILE, event_id=event_id,
     )
     return LabeledEvent(ev, label=1 if (sideload and (a11y or notif)) else 0, campaign="android_apk_fraud" if (sideload and (a11y or notif)) else "android_ok")
+
+
+# ---------------- Zeek conn.log (JSON) & DARPA TC Provenance JSON ----------------
+
+def convert_zeek_conn_record(rec: Dict[str, object], event_id: int = 0) -> LabeledEvent:
+    """Convert one Zeek JSON ``conn.log`` event into Canonical OCSF."""
+    src_ip = str(rec.get("id.orig_h") or "0.0.0.0")
+    dst_ip = str(rec.get("id.resp_h") or "0.0.0.0")
+    dport = int(rec.get("id.resp_p") or 0)
+    orig_b = float(rec.get("orig_bytes") or 0.0)
+    resp_b = float(rec.get("resp_bytes") or 0.0)
+    orig_p = float(rec.get("orig_pkts") or 0.0)
+    resp_p = float(rec.get("resp_pkts") or 0.0)
+    dur = float(rec.get("duration") or 0.001)
+    proto = str(rec.get("proto") or "tcp").lower()
+    ts = float(rec.get("ts") or event_id)
+    src_priv, dst_priv = _is_private_ip(src_ip), _is_private_ip(dst_ip)
+    ratio = orig_b / max(1.0, orig_b + resp_b)
+    is_priv_port = dport in (22, 445, 3389, 88, 389, 636)
+    cap = CapabilityCoords(
+        priv_dst=0.8 if is_priv_port else 0.4,
+        trust_src=0.8 if src_priv else 0.1,
+        trust_dst=0.85 if dst_priv else 0.1,
+        is_egress=1.0 if (src_priv and not dst_priv) else 0.0,
+        is_ingress=1.0 if (not src_priv and dst_priv) else 0.0,
+        is_lateral=1.0 if (src_priv and dst_priv and is_priv_port) else 0.0,
+        is_bulk_fanout_or_sweep=1.0 if (orig_b > 500_000 and ratio > 0.85) else 0.0,
+    )
+    shape = (
+        min(1.0, math.log1p(resp_b) / 16.0),
+        min(1.0, math.log1p(orig_b) / 16.0),
+        min(1.0, math.log1p(resp_p) / 12.0),
+        min(1.0, math.log1p(orig_p) / 12.0),
+        min(1.0, math.log1p(max(0.0, dur)) / 10.0),
+        ratio,
+        min(1.0, dport / 65535.0),
+        1.0 if proto == "udp" else 0.0,
+        1.0 if dport == 53 else 0.0,
+        1.0 if proto == "icmp" else 0.0,
+        *[0.0] * (D_SHAPE - 10),
+    )
+    ev = CanonicalEvent(
+        src=EntityRef(stable_hash64(src_ip), EntityType.HOST),
+        dst=EntityRef(stable_hash64(f"{dst_ip}:{dport}"), EntityType.SOCKET),
+        verb=Verb.DNS_QUERY if dport == 53 else Verb.CONNECT,
+        cap=cap, shape=shape, timestamp=ts, ingest_time=ts + 0.01,
+        domain=Domain.ENCRYPTED_NETWORK, event_id=event_id,
+    )
+    lbl = int(rec.get("label") or 0)
+    return LabeledEvent(ev, label=lbl, campaign=str(rec.get("attack") or ("zeek_attack" if lbl else "zeek_benign")))
+
+
+def convert_darpa_tc_edge(rec: Dict[str, object], event_id: int = 0) -> LabeledEvent:
+    """Convert one DARPA Transparent Computing (CDM-flattened) provenance edge to OCSF."""
+    src_id = str(rec.get("src_uuid") or rec.get("subject") or "s0")
+    dst_id = str(rec.get("dst_uuid") or rec.get("object") or "d0")
+    etype_raw = str(rec.get("event_type") or "EVENT_READ").upper()
+    obj_path = str(rec.get("object_path") or "")
+    ts = float(rec.get("timestamp_ns") or 0.0) / 1e9 if float(rec.get("timestamp_ns") or 0.0) > 1e12 else float(rec.get("timestamp") or event_id)
+    path_low = obj_path.lower()
+
+    if "EXECUTE" in etype_raw:
+        verb, dst_t = Verb.EXEC, EntityType.PROCESS
+    elif "FORK" in etype_raw or "CLONE" in etype_raw:
+        verb, dst_t = Verb.SPAWN, EntityType.PROCESS
+    elif "CONNECT" in etype_raw or "SEND" in etype_raw:
+        verb, dst_t = Verb.CONNECT, EntityType.SOCKET
+    elif "WRITE" in etype_raw or "MODIFY" in etype_raw:
+        verb, dst_t = Verb.WRITE, EntityType.FILE
+    elif "UNLINK" in etype_raw:
+        verb, dst_t = Verb.DELETE, EntityType.FILE
+    elif "MPROTECT" in etype_raw or "MMAP" in etype_raw:
+        verb, dst_t = Verb.INJECT, EntityType.PROCESS
+    else:
+        verb, dst_t = Verb.READ, EntityType.FILE
+
+    cap = CapabilityCoords(
+        touches_cred=1.0 if any(k in path_low for k in ("shadow", "passwd", "ssh", "key", "token")) else 0.0,
+        touches_kernel_or_mem=1.0 if verb == Verb.INJECT else 0.0,
+        touches_audit=1.0 if "audit" in path_low or "/var/log" in path_low else 0.0,
+        touches_persistence=1.0 if any(k in path_low for k in ("cron", "systemd", "rc.local", "authorized_keys")) else 0.0,
+        is_egress=1.0 if dst_t == EntityType.SOCKET and "SEND" in etype_raw else 0.0,
+    )
+    ev = CanonicalEvent(
+        src=EntityRef(stable_hash64(src_id), EntityType.PROCESS),
+        dst=EntityRef(stable_hash64(dst_id), dst_t),
+        verb=verb, cap=cap, shape=extract_shape_features(obj_path),
+        timestamp=ts, ingest_time=ts + 0.005, domain=Domain.OS_ENDPOINT, event_id=event_id,
+    )
+    lbl = int(rec.get("label") or 0)
+    return LabeledEvent(ev, label=lbl, campaign=str(rec.get("campaign") or ("darpa_apt" if lbl else "darpa_benign")))
