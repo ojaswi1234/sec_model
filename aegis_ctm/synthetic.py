@@ -215,6 +215,78 @@ def _attack_campaign(
     return out
 
 
+def _seq_only_attack_campaign(
+    rng: random.Random,
+    kind: str,
+    start_id: int,
+    start_ts: float,
+    host_pool: int,
+) -> List[LabeledEvent]:
+    """Sequential-only mimicry campaign where EVERY event's marginals match benign traffic.
+
+    Individual ``(cap, shape, domain, verb, entity_type)`` are sampled identically to
+    ``_benign_event`` (so stateless ``B0_diag_zscore`` & ``B2_simple_mlp_ae`` are
+    mathematically blind!). Only causal workflow order, cross-entity hop structure,
+    and micro-burst inter-arrival timing distinguish these attacks.
+    """
+    out: List[LabeledEvent] = []
+    eid = start_id
+    ts = start_ts
+    chain_actor = 1000 + rng.randrange(host_pool)
+    chain_mid = 2000 + rng.randrange(host_pool)
+    chain_end = 2000 + rng.randrange(host_pool)
+
+    # Normal benign workflows are strictly:
+    #   (DNS_QUERY, CONNECT, READ, WRITE), (AUTH, INVOKE_TOOL, READ),
+    #   (SPAWN, READ, WRITE), (FUNDS_TRANSFER, WEBHOOK_CALLBACK)
+    # These stealth chains use ONLY the exact same benign verbs/features,
+    # arranged in NEVER-SEEN transitions & rapid cross-entity micro-bursts!
+    if kind == "seq_reversed_chain":
+        plan = [
+            (chain_actor, chain_mid, Verb.WRITE, 0.001),
+            (chain_mid, chain_end, Verb.DNS_QUERY, 0.001),
+            (chain_end, chain_actor, Verb.AUTH, 0.001),
+            (chain_actor, chain_mid, Verb.CONNECT, 0.001),
+        ]
+    elif kind == "seq_rapid_loop":
+        plan = [
+            (chain_actor, chain_mid, Verb.INVOKE_TOOL, 0.0006),
+            (chain_mid, chain_actor, Verb.INVOKE_TOOL, 0.0006),
+            (chain_actor, chain_mid, Verb.INVOKE_TOOL, 0.0006),
+            (chain_mid, chain_end, Verb.WRITE, 0.0006),
+        ]
+    elif kind == "seq_cred_hop":
+        plan = [
+            (chain_actor, chain_mid, Verb.AUTH, 0.0008),
+            (chain_mid, chain_end, Verb.WRITE, 0.0008),
+            (chain_end, chain_actor, Verb.DNS_QUERY, 0.0008),
+        ]
+    else:  # "seq_fanin_burst"
+        target = 2000 + rng.randrange(host_pool)
+        plan = [(1000 + (i % host_pool), target, Verb.CONNECT, 0.0005) for i in range(8)]
+
+    for src_h, dst_h, verb, gap in plan:
+        ts += gap
+        b = _benign_event(rng, eid, ts, host_pool, hard_lookalike=False, forced_verb=verb, forced_src=src_h)
+        ev = b.event
+        # Keep EXACT benign cap, shape, domain, src_type, dst_type — only dst_h & timestamp link the chain!
+        linked = CanonicalEvent(
+            src=ev.src,
+            dst=EntityRef(dst_h, ev.dst.entity_type, role_id=dst_h % 6, criticality=ev.dst.criticality),
+            verb=ev.verb,
+            cap=ev.cap,
+            shape=ev.shape,
+            timestamp=ts,
+            ingest_time=ts + 0.005,
+            domain=ev.domain,
+            observability_confidence=1.0,
+            event_id=eid,
+        )
+        out.append(LabeledEvent(linked, label=1, campaign=kind, is_attack_node=True))
+        eid += 1
+    return out
+
+
 def generate_splits(
     *,
     seed: int = 42,
@@ -229,12 +301,17 @@ def generate_splits(
     pid_spray_count: int = 0,
     sleep_gap_sec: float = 0.0,
     hard_mode: bool = False,
+    seq_only: bool = False,
 ) -> Dict[str, List[LabeledEvent]]:
     """Produce strictly chronological train / calib / test splits (zero leakage).
 
     When ``hard_mode=True``, injects realistic Markov benign workflows AND 12%
     hard benign admin/CI/backup lookalikes so stateless baselines (A1) cannot
     cheat single-event marginals.
+
+    When ``seq_only=True``, generates pure sequential-only mimicry attacks whose
+    individual ``(cap, shape, verb, domain)`` vectors are indistinguishable from
+    benign traffic — exposing whether a model truly uses causal memory & timing.
     """
     rng = random.Random(seed)
     ts = 1_700_000_000.0
@@ -242,7 +319,7 @@ def generate_splits(
 
     def _emit_benign_stream(target: List[LabeledEvent], count: int) -> None:
         nonlocal ts, eid
-        if not hard_mode:
+        if not (hard_mode or seq_only):
             for _ in range(count):
                 ts += rng.uniform(0.05, 0.5)
                 target.append(_benign_event(rng, eid, ts, host_pool))
@@ -257,7 +334,12 @@ def generate_splits(
                     break
                 ts += rng.uniform(0.05, 0.4)
                 target.append(
-                    _benign_event(rng, eid, ts, host_pool, hard_lookalike=True, forced_verb=v, forced_src=actor)
+                    _benign_event(
+                        rng, eid, ts, host_pool,
+                        hard_lookalike=(hard_mode and not seq_only),
+                        forced_verb=v,
+                        forced_src=actor,
+                    )
                 )
                 eid += 1
                 emitted += 1
@@ -297,7 +379,11 @@ def generate_splits(
         test.append(LabeledEvent(ev, label=0, campaign="pid_spray"))
         eid += 1
 
-    attack_kinds = ["apt_exfil", "ai_agent_hijack", "audit_tamper", "honeytoken", "swarm_probe", "agent_burst"]
+    attack_kinds = (
+        ["seq_reversed_chain", "seq_rapid_loop", "seq_cred_hop", "seq_fanin_burst"]
+        if seq_only
+        else ["apt_exfil", "ai_agent_hijack", "audit_tamper", "honeytoken", "swarm_probe", "agent_burst"]
+    )
     attack_slots = sorted(rng.sample(range(max(10, n_test_benign)), min(n_test_benign, n_attacks_per_kind * len(attack_kinds))))
     kind_queue = [k for k in attack_kinds for _ in range(n_attacks_per_kind)]
     rng.shuffle(kind_queue)
@@ -309,15 +395,18 @@ def generate_splits(
     for i, b_item in enumerate(test_benign):
         test.append(b_item)
         if i in slot_map:
-            chain = _attack_campaign(
-                rng,
-                slot_map[i],
-                eid,
-                b_item.event.timestamp + 0.01,
-                chaff_per_step=chaff_per_step,
-                polymorphic=polymorphic,
-                sleep_gap_sec=sleep_gap_sec,
-            )
+            if seq_only:
+                chain = _seq_only_attack_campaign(rng, slot_map[i], eid, b_item.event.timestamp + 0.001, host_pool)
+            else:
+                chain = _attack_campaign(
+                    rng,
+                    slot_map[i],
+                    eid,
+                    b_item.event.timestamp + 0.01,
+                    chaff_per_step=chaff_per_step,
+                    polymorphic=polymorphic,
+                    sleep_gap_sec=sleep_gap_sec,
+                )
             test.extend(chain)
             eid += len(chain)
             ts = max(ts, chain[-1].event.timestamp)

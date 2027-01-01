@@ -23,6 +23,7 @@ python3 scripts/setup_cloud_env.py "${ARGS[@]}"
 
 echo "=== [2/3] Running Phase 3 benchmarks ==="
 python3 scripts/train_phase3_real.py --dataset hard_synth --tier base --epochs "$EPOCHS" --amp fp16
+python3 scripts/train_phase3_real.py --dataset hard_seq --tier base --epochs "$EPOCHS" --amp fp16
 if [[ -f data/processed/netflow/train.jsonl ]] && [[ $(wc -l < data/processed/netflow/train.jsonl) -ge 500 ]]; then
   python3 scripts/train_phase3_real.py --dataset netflow --tier base --epochs "$EPOCHS" --amp fp16
 else

@@ -48,6 +48,7 @@ class TorchModelConfig:
     use_cap: bool = True
     use_delta_cfc: bool = True
     use_taint: bool = True
+    use_role_prior: bool = True  # Learnable BIBO-bounded M_prior[entity_type] for cold-start entities
     loss_mode: str = "jepa_sigreg"  # {"jepa_sigreg", "jepa_vicreg", "recon_ae"}
     rollout_steps: int = 3
 
@@ -344,6 +345,10 @@ class AegisCTMTorch(nn.Module):
         )
         self.rollout_head = nn.Linear(cfg.d_latent, cfg.rollout_steps * cfg.d_cap)
         self.sigreg = SIGRegLoss(num_projections=cfg.sigreg_projections)
+        # Learnable per-entity-type cold-start prior M_prior[entity_type] (zero-init -> smooth warmup)
+        self.role_prior_fast = nn.Parameter(torch.zeros(cfg.n_entity_types, cfg.d_val, cfg.d_key))
+        self.role_prior_slow = nn.Parameter(torch.zeros(cfg.n_entity_types, cfg.d_val, cfg.d_key))
+        self.role_prior_q = nn.Parameter(torch.zeros(cfg.n_entity_types, cfg.d_key))
 
     @torch.no_grad()
     def update_ema_target(self) -> None:
@@ -353,9 +358,35 @@ class AegisCTMTorch(nn.Module):
         for pt, po in zip(self.tgt_head.parameters(), self.ctx_head.parameters()):
             pt.data.mul_(m).add_(po.data, alpha=1.0 - m)
 
-    def _init_states(
-        self, batch: int, device: torch.device
+    def init_entity_state(
+        self, entity_type: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return BIBO-bounded initial ``(s_fast, s_slow, q_prev)`` for unseen entities.
+
+        Applying ``tanh(.) * (v_max / sqrt(d_val * d_key))`` enforces
+        ``||S_0||_F <= v_max <= V_bound`` so Theorem 1 holds unconditionally for all ``t >= 0``.
+        """
+        batch = entity_type.shape[0]
+        device = entity_type.device
+        if not self.cfg.use_role_prior:
+            return (
+                torch.zeros(batch, self.cfg.d_val, self.cfg.d_key, device=device, dtype=torch.float32),
+                torch.zeros(batch, self.cfg.d_val, self.cfg.d_key, device=device, dtype=torch.float32),
+                torch.zeros(batch, self.cfg.d_key, device=device, dtype=torch.float32),
+            )
+        with torch.autocast(device_type=device.type, enabled=False):
+            scale = self.cfg.v_max / max(1.0, (self.cfg.d_val * self.cfg.d_key) ** 0.5)
+            et = entity_type.long()
+            sf = torch.tanh(self.role_prior_fast[et].float()) * scale
+            ss = torch.tanh(self.role_prior_slow[et].float()) * scale
+            qp = F.normalize(self.role_prior_q[et].float(), dim=-1, eps=1e-6)
+            return sf, ss, qp
+
+    def _init_states(
+        self, batch: int, device: torch.device, entity_type: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if entity_type is not None and self.cfg.use_role_prior:
+            return self.init_entity_state(entity_type)
         sf = torch.zeros(batch, self.cfg.d_val, self.cfg.d_key, device=device, dtype=torch.float32)
         ss = torch.zeros(batch, self.cfg.d_val, self.cfg.d_key, device=device, dtype=torch.float32)
         q0 = torch.zeros(batch, self.cfg.d_key, device=device, dtype=torch.float32)
@@ -428,7 +459,7 @@ class AegisCTMTorch(nn.Module):
             meta=meta,
         )
 
-        sf, ss, q_prev = self._init_states(bsz, device)
+        sf, ss, q_prev = self._init_states(bsz, device, entity_type=batch["dst_type"][:, 0])
         if self.cfg.use_delta_cfc:
             o_seq, sf, ss, surp_seq = self.cell.forward_sequence(x_seq, batch["phi_dt"], sf, ss, q_prev)
         else:

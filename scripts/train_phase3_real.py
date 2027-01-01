@@ -333,11 +333,19 @@ def _flat_features(item: LabeledEvent) -> List[float]:
     return list(e.cap.as_tuple()) + s + [float(int(e.verb)) / max(1, N_VERBS)]
 
 
-def _compute_directional_taints(events: List[LabeledEvent]) -> Tuple[List[List[float]], List[List[float]], List[float]]:
-    """Compute strictly directional (taint_prev, taint_curr, phi_dt) sequences."""
+def _compute_directional_taints_with_src(
+    events: List[LabeledEvent],
+) -> Tuple[List[List[float]], List[List[float]], List[float], List[List[float]]]:
+    """Compute strictly directional ``(dst_taint_prev, dst_taint_curr, phi_dt, src_taint_pre)``.
+
+    Separating ``dst_taint_prev`` (pre-event state of ``dst`` for the neural stream)
+    from ``src_taint_pre`` (pre-event taint of acting ``src`` for ``evaluate_invariants``)
+    fixes the P0 bug where multi-hop chains (``apt_exfil``, ``ai_agent_hijack``)
+    passed an empty fresh ``dst`` taint as ``src_taint``!
+    """
     last_ts: Dict[int, float] = {}
     ent_taint: Dict[int, List[float]] = {}
-    t_prev_list, t_curr_list, phi_list = [], [], []
+    t_prev_list, t_curr_list, phi_list, src_pre_list = [], [], [], []
     for item in events:
         e = item.event
         prev = last_ts.get(e.dst.key_hash, e.timestamp)
@@ -347,13 +355,20 @@ def _compute_directional_taints(events: List[LabeledEvent]) -> Tuple[List[List[f
         st_old = ent_taint.get(e.src.key_hash, [0.0] * D_TAINT)
         dt_old = ent_taint.get(e.dst.key_hash, [0.0] * D_TAINT)
         t_prev_list.append(list(dt_old))
+        src_pre_list.append(list(st_old))
         pushes = e.verb in _PROPAGATING_VERBS
         cum = [max(dt_old[i] * 0.995, st_old[i] * 0.995 if pushes else 0.0, bt[i]) for i in range(D_TAINT)]
         ent_taint[e.dst.key_hash] = cum
         ent_taint[e.src.key_hash] = [max(st_old[i] * 0.995, bt[i] if i in HIGH_RISK_TAINT_BITS else 0.0) for i in range(D_TAINT)]
         t_curr_list.append(cum)
         phi_list.append(math.log1p(gap / 1e-3))
-    return t_prev_list, t_curr_list, phi_list
+    return t_prev_list, t_curr_list, phi_list, src_pre_list
+
+
+def _compute_directional_taints(events: List[LabeledEvent]) -> Tuple[List[List[float]], List[List[float]], List[float]]:
+    """Backward-compatible wrapper returning ``(dst_taint_prev, dst_taint_curr, phi_dt)``."""
+    tp, tc, phi, _ = _compute_directional_taints_with_src(events)
+    return tp, tc, phi
 
 
 def run_b0_diag_zscore(
@@ -548,11 +563,16 @@ def _score_entity_isolated(model, events: List[LabeledEvent], cfg, device, torch
             e = item.event
             h = e.dst.key_hash
             if h not in state_bank:
-                state_bank[h] = (
-                    torch_mod.zeros(1, cfg.d_val, cfg.d_key, device=device, dtype=torch_mod.float32),
-                    torch_mod.zeros(1, cfg.d_val, cfg.d_key, device=device, dtype=torch_mod.float32),
-                    torch_mod.zeros(1, cfg.d_key, device=device, dtype=torch_mod.float32),
-                )
+                if hasattr(model, "init_entity_state"):
+                    state_bank[h] = model.init_entity_state(
+                        torch_mod.tensor([int(e.dst.entity_type)], device=device, dtype=torch_mod.long)
+                    )
+                else:
+                    state_bank[h] = (
+                        torch_mod.zeros(1, cfg.d_val, cfg.d_key, device=device, dtype=torch_mod.float32),
+                        torch_mod.zeros(1, cfg.d_val, cfg.d_key, device=device, dtype=torch_mod.float32),
+                        torch_mod.zeros(1, cfg.d_key, device=device, dtype=torch_mod.float32),
+                    )
             sf, ss, qp = state_bank[h]
             sv = ((list(e.shape) if e.shape else [0.0] * D_SHAPE) + [0.0] * D_SHAPE)[:D_SHAPE]
             out = model.step_stream(
@@ -583,6 +603,9 @@ def resolve_splits(args: argparse.Namespace) -> Tuple[List[LabeledEvent], List[L
     if args.dataset == "hard_synth":
         sp = generate_splits(seed=args.seed, n_train=6000, n_calib=2000, n_test_benign=3000, n_attacks_per_kind=6, chaff_per_step=20, calib_poison_eps=0.02, hard_mode=True)
         return sp["train"], sp["calib"], sp["test"]
+    if args.dataset == "hard_seq":
+        sp = generate_splits(seed=args.seed, n_train=6000, n_calib=2000, n_test_benign=3000, n_attacks_per_kind=10, seq_only=True)
+        return sp["train"], sp["calib"], sp["test"]
     if args.dataset == "otrf":
         all_ev = load_jsonl(ROOT / "data" / "samples" / "public_real" / "otrf_lsass_ocsf.jsonl")
         benign = [x for x in all_ev if x.label == 0]
@@ -595,7 +618,7 @@ def resolve_splits(args: argparse.Namespace) -> Tuple[List[LabeledEvent], List[L
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Phase 3 research-grade benchmark vs Bilot/GRU baselines")
-    p.add_argument("--dataset", choices=["beth", "netflow", "sample", "hard_synth", "otrf", "custom"], default="hard_synth")
+    p.add_argument("--dataset", choices=["beth", "netflow", "sample", "hard_synth", "hard_seq", "otrf", "custom"], default="hard_synth")
     p.add_argument("--train-jsonl", default="")
     p.add_argument("--calib-jsonl", default="")
     p.add_argument("--test-jsonl", default="")
@@ -732,13 +755,13 @@ def main() -> None:
             print(ri, flush=True)
 
             # Hybrid fusion: unsupervised calibration-weighted invariant boosts
-            # (hard floors for INV-001/002; neural-gated damping for noisy benign-firing rules)
+            # (uses pre-event src_taint for evaluate_invariants so multi-hop chains fire accurately!)
             sub_cal = calib[: len(iso_cal)]
             sub_test = test[: len(iso_te)]
-            tp_cal, tc_cal, _ = _compute_directional_taints(sub_cal)
-            tp_iso, tc_iso, _ = _compute_directional_taints(sub_test)
+            _, tc_cal, _, src_cal = _compute_directional_taints_with_src(sub_cal)
+            _, tc_iso, _, src_iso = _compute_directional_taints_with_src(sub_test)
             hyb_cal, hyb_s, hyb_rules, rule_rates = compute_hybrid_scores(
-                sub_cal, iso_cal, sub_test, iso_te, tp_cal, tc_cal, tp_iso, tc_iso,
+                sub_cal, iso_cal, sub_test, iso_te, src_cal, tc_cal, src_iso, tc_iso,
             )
             rh, thr_h = _evaluate_scores(
                 "Aegis_CTM_Hybrid", hyb_cal, hyb_s, iso_y, params=params, train_sec=tr_sec,

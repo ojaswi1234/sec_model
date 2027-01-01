@@ -113,3 +113,47 @@ def test_hybrid_fusion_anti_poison_and_damps_benign_rules() -> None:
     assert "INV-001" in rules_p[0]
     assert rates_p["INV-001"] == 1.0
     assert abs((hyb_poison[0] - 0.10) - 0.35) < 1e-6
+
+
+def test_src_taint_bugfix_fires_multi_hop_invariants() -> None:
+    from aegis_ctm.invariants import evaluate_invariants
+    from aegis_ctm.synthetic import generate_splits
+
+    mod = _load_phase3()
+    sp = generate_splits(
+        seed=42, n_train=600, n_calib=400, n_test_benign=600,
+        n_attacks_per_kind=3, chaff_per_step=10, calib_poison_eps=0.0, hard_mode=True,
+    )
+    te = sp["test"]
+    _, tc, _, src_pre = mod._compute_directional_taints_with_src(te)
+    ai_hits = set()
+    apt_hits = set()
+    for i, it in enumerate(te):
+        for h in evaluate_invariants(it.event, tuple(src_pre[i]), tuple(tc[i])):
+            if it.campaign == "ai_agent_hijack":
+                ai_hits.add(h.rule_id)
+            elif it.campaign == "apt_exfil":
+                apt_hits.add(h.rule_id)
+    assert "INV-006" in ai_hits, f"Expected INV-006 on ai_agent_hijack, got {ai_hits}"
+    assert "INV-004" in apt_hits or "INV-003" in apt_hits, f"Expected INV-003/004 on apt_exfil, got {apt_hits}"
+
+
+def test_hard_seq_blinds_stateless_zscore() -> None:
+    from aegis_ctm.synthetic import generate_splits
+
+    mod = _load_phase3()
+    sp = generate_splits(
+        seed=42, n_train=2000, n_calib=600, n_test_benign=1200,
+        n_attacks_per_kind=8, seq_only=True,
+    )
+    r0, _, _ = mod.run_b0_diag_zscore(sp["train"], sp["calib"], sp["test"], eps=0.01, n_boot=20)
+    prevalence = sum(x.label for x in sp["test"]) / len(sp["test"])
+    # Stateless single-event z-score must collapse near random prevalence on seq-only mimicry!
+    assert r0["pr_auc"] < prevalence + 0.12, f"B0 leaked point signal on hard_seq: {r0['pr_auc']} vs prev {prevalence:.3f}"
+
+
+def test_torch_model_has_bibo_role_prior() -> None:
+    src = (ROOT / "aegis_ctm" / "torch_model.py").read_text()
+    assert "role_prior_fast" in src
+    assert "def init_entity_state(" in src
+    assert "use_role_prior" in src
