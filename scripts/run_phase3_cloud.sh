@@ -8,12 +8,16 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 MAX_EVENTS="${MAX_EVENTS:-120000}"
-EPOCHS="${EPOCHS:-15}"
+EPOCHS="${EPOCHS:-25}"
 
 echo "=== [1/3] Auto-setup & real dataset integration (max_events=$MAX_EVENTS) ==="
 ARGS=(--install-deps --fetch-small-otrf --max-events "$MAX_EVENTS")
 if [[ "${FETCH_KAGGLE:-0}" == "1" ]]; then
-  ARGS+=(--fetch-kaggle)
+  if [[ -f "$HOME/.kaggle/kaggle.json" ]] || [[ -n "${KAGGLE_USERNAME:-}" && -n "${KAGGLE_KEY:-}" ]]; then
+    ARGS+=(--fetch-kaggle)
+  else
+    echo "[WARN] FETCH_KAGGLE=1 requested, but ~/.kaggle/kaggle.json (or KAGGLE_USERNAME/KAGGLE_KEY) is missing."
+  fi
 fi
 python3 scripts/setup_cloud_env.py "${ARGS[@]}"
 

@@ -75,3 +75,41 @@ def test_torch_model_has_vectorized_sequence_path() -> None:
     src = (ROOT / "aegis_ctm" / "torch_model.py").read_text()
     assert "def forward_sequence(" in src
     assert "self.cell.forward_sequence(" in src
+
+
+def test_hybrid_fusion_anti_poison_and_damps_benign_rules() -> None:
+    from aegis_ctm.synthetic import generate_splits
+
+    mod = _load_phase3()
+    sp = generate_splits(
+        seed=42, n_train=600, n_calib=400, n_test_benign=400,
+        n_attacks_per_kind=2, chaff_per_step=10, calib_poison_eps=0.02, hard_mode=True,
+    )
+    cal = sp["calib"]
+    te = sp["test"]
+    tp_c, tc_c, _ = mod._compute_directional_taints(cal)
+    tp_t, tc_t, _ = mod._compute_directional_taints(te)
+
+    # Flat benign neural energy (0.14) vs borderline elevated attack energy (0.335)
+    cal_n = [0.14] * len(cal)
+    te_n = [0.335 if x.label == 1 else 0.14 for x in te]
+    hyb_c, hyb_t, rules_t, rates = mod.compute_hybrid_scores(cal, cal_n, te, te_n, tp_c, tc_c, tp_t, tc_t)
+
+    # Any noisy contextual rule seen in calib must NOT push a 0.14 benign admin above 0.335 attack
+    for i, it in enumerate(te):
+        if it.label == 0 and it.campaign == "benign_admin" and rules_t[i]:
+            assert hyb_t[i] < 0.22, f"benign_admin leaked above floor: {hyb_t[i]} rules={rules_t[i]}"
+        if it.campaign in ("audit_tamper", "honeytoken") and rules_t[i]:
+            # Hard invariants keep full +0.35 floor even if seen in poisoned calib
+            assert hyb_t[i] >= te_n[i] + 0.349
+
+    # Poisoning test: confirm INV-001/INV-002 are still +0.35 when audit_tamper appears in calib
+    audit_ev = next(x for x in te if x.campaign == "audit_tamper")
+    tp_a, tc_a, _ = mod._compute_directional_taints([audit_ev])
+    _, hyb_poison, rules_p, rates_p = mod.compute_hybrid_scores(
+        [audit_ev] * 5, [0.10] * 5, [audit_ev], [0.10],
+        tp_a * 5, tc_a * 5, tp_a, tc_a,
+    )
+    assert "INV-001" in rules_p[0]
+    assert rates_p["INV-001"] == 1.0
+    assert abs((hyb_poison[0] - 0.10) - 0.35) < 1e-6

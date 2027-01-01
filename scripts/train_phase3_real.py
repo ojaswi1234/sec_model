@@ -246,16 +246,82 @@ def _save_comparison_plot(curves: Dict[str, Tuple[List[float], List[int]]], drif
     plt.close(fig)
 
 
-def _dump_error_analysis(items: List[LabeledEvent], scores: List[float], thr: float, out_path: Path, top_k: int = 15) -> None:
+def _dump_error_analysis(
+    items: List[LabeledEvent],
+    scores: List[float],
+    thr: float,
+    out_path: Path,
+    top_k: int = 15,
+    inv_rules: Optional[List[List[str]]] = None,
+) -> None:
     fps, fns = [], []
-    for it, s in zip(items, scores):
+    for idx, (it, s) in enumerate(zip(items, scores)):
+        rules = inv_rules[idx] if inv_rules is not None and idx < len(inv_rules) else []
         if it.label == 0 and s >= thr:
-            fps.append({"event_id": it.event.event_id, "score": round(s, 5), "domain": it.event.domain.name, "verb": it.event.verb.name, "campaign": it.campaign})
+            fps.append({"event_id": it.event.event_id, "score": round(s, 5), "domain": it.event.domain.name, "verb": it.event.verb.name, "campaign": it.campaign, "inv_rules": rules})
         elif it.label == 1 and s < thr:
-            fns.append({"event_id": it.event.event_id, "score": round(s, 5), "domain": it.event.domain.name, "verb": it.event.verb.name, "campaign": it.campaign})
+            fns.append({"event_id": it.event.event_id, "score": round(s, 5), "domain": it.event.domain.name, "verb": it.event.verb.name, "campaign": it.campaign, "inv_rules": rules})
     fps.sort(key=lambda x: x["score"], reverse=True)
     fns.sort(key=lambda x: x["score"])
     out_path.write_text(json.dumps({"threshold": round(thr, 5), "top_fp": fps[:top_k], "top_fn": fns[:top_k], "fp_count": len(fps), "fn_count": len(fns)}, indent=2))
+
+
+HARD_INVARIANTS = frozenset({"INV-001", "INV-002"})  # audit tamper & honeytoken: immune to calib poisoning
+
+
+def compute_hybrid_scores(
+    cal_items: List[LabeledEvent],
+    cal_neural: List[float],
+    test_items: List[LabeledEvent],
+    test_neural: List[float],
+    tp_cal: List[List[float]],
+    tc_cal: List[List[float]],
+    tp_test: List[List[float]],
+    tc_test: List[List[float]],
+) -> Tuple[List[float], List[float], List[List[str]], Dict[str, float]]:
+    """Fuse neural energy with unsupervised calibration-weighted invariant boosts.
+
+    - ``INV-001`` / ``INV-002`` stay hard ``+0.35`` floors (immune to calib poisoning).
+    - Contextual rules unseen in benign ``calib`` keep high-specificity boosts.
+    - Contextual rules that DO fire on benign ``calib`` (e.g., ``INV-003``/``INV-004``
+      on admin lookalikes) are downgraded to a neural-gated, prevalence-damped
+      corroboration multiplier so low-energy benign events cannot leapfrog attacks.
+    """
+    cal_hits = [evaluate_invariants(ev.event, tuple(tp_cal[i]), tuple(tc_cal[i])) for i, ev in enumerate(cal_items)]
+    test_hits = [evaluate_invariants(ev.event, tuple(tp_test[i]), tuple(tc_test[i])) for i, ev in enumerate(test_items)]
+
+    counts: Dict[str, int] = defaultdict(int)
+    for hits in cal_hits:
+        for h in hits:
+            counts[h.rule_id] += 1
+    n_cal = max(1, len(cal_items))
+    rule_rates = {rid: round(c / n_cal, 6) for rid, c in sorted(counts.items())}
+    cal_med = max(_percentile(cal_neural, 0.50), 1e-6) if cal_neural else 1e-6
+
+    def _event_bonus(neural_s: float, hits) -> float:
+        if not hits:
+            return 0.0
+        best = 0.0
+        gate = min(1.0, max(0.0, neural_s / cal_med))
+        for h in hits:
+            if h.rule_id in HARD_INVARIANTS:
+                b = 0.35
+            else:
+                rate = counts.get(h.rule_id, 0) / n_cal
+                if rate == 0.0:
+                    b = 0.28 if h.severity >= 4 else 0.16
+                else:
+                    sev_scale = 0.25 if h.severity >= 4 else 0.12
+                    idf_damp = 1.0 / (1.0 + 100.0 * rate)
+                    b = neural_s * sev_scale * gate * idf_damp
+            if b > best:
+                best = b
+        return best
+
+    hyb_cal = [cal_neural[i] + _event_bonus(cal_neural[i], cal_hits[i]) for i in range(len(cal_items))]
+    hyb_test = [test_neural[i] + _event_bonus(test_neural[i], test_hits[i]) for i in range(len(test_items))]
+    test_rules = [[h.rule_id for h in hits] for hits in test_hits]
+    return hyb_cal, hyb_test, test_rules, rule_rates
 
 
 # ---------------- Features & Baselines ----------------
@@ -665,27 +731,24 @@ def main() -> None:
             results.append(ri); curves["Aegis_CTM_Isolated"] = (iso_te, iso_y); drifts["Aegis_CTM_Isolated"] = ri["drift_q1_q4"]
             print(ri, flush=True)
 
-            # Hybrid fusion: calibrated neural isolated energy + gentle symbolic bonus
-            # (matches calibration & test transforms so benign admin rules never blow up R@1e-3!)
+            # Hybrid fusion: unsupervised calibration-weighted invariant boosts
+            # (hard floors for INV-001/002; neural-gated damping for noisy benign-firing rules)
             sub_cal = calib[: len(iso_cal)]
             sub_test = test[: len(iso_te)]
             tp_cal, tc_cal, _ = _compute_directional_taints(sub_cal)
             tp_iso, tc_iso, _ = _compute_directional_taints(sub_test)
-
-            def _inv_bonus(ev_item: LabeledEvent, t_p, t_c) -> float:
-                hits = evaluate_invariants(ev_item.event, tuple(t_p), tuple(t_c))
-                if not hits:
-                    return 0.0
-                max_s = max(h.severity for h in hits)
-                return 0.35 if max_s >= 4 else 0.08 * max_s
-
-            hyb_cal = [iso_cal[i] + _inv_bonus(sub_cal[i], tp_cal[i], tc_cal[i]) for i in range(len(sub_cal))]
-            hyb_s = [iso_te[i] + _inv_bonus(sub_test[i], tp_iso[i], tc_iso[i]) for i in range(len(sub_test))]
-            rh, thr_h = _evaluate_scores("Aegis_CTM_Hybrid", hyb_cal, hyb_s, iso_y, params=params, train_sec=tr_sec, latency_us=iso_lat, eps=args.eps, n_boot=args.n_boot)
+            hyb_cal, hyb_s, hyb_rules, rule_rates = compute_hybrid_scores(
+                sub_cal, iso_cal, sub_test, iso_te, tp_cal, tc_cal, tp_iso, tc_iso,
+            )
+            rh, thr_h = _evaluate_scores(
+                "Aegis_CTM_Hybrid", hyb_cal, hyb_s, iso_y, params=params, train_sec=tr_sec,
+                latency_us=iso_lat, eps=args.eps, n_boot=args.n_boot,
+                extra={"calib_rule_rates": rule_rates},
+            )
             results.append(rh); curves["Aegis_CTM_Hybrid"] = (hyb_s, iso_y); drifts["Aegis_CTM_Hybrid"] = rh["drift_q1_q4"]
             print(rh, flush=True)
 
-            _dump_error_analysis(sub_test, hyb_s, thr_h, out_dir / "error_analysis.json")
+            _dump_error_analysis(sub_test, hyb_s, thr_h, out_dir / "error_analysis.json", inv_rules=hyb_rules)
             torch.save({"config": cfg.__dict__, "state_dict": model.state_dict()}, out_dir / "aegis_phase3.pt")
     else:
         _dump_error_analysis(test, s0, t0_thr, out_dir / "error_analysis.json")
